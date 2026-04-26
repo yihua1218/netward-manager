@@ -6,6 +6,7 @@ use crate::inventory::{Inventory, InventorySummary};
 use crate::models::User;
 use crate::ssh_config::{render_ssh_config, validate_inventory};
 use crate::ssh_import;
+use crate::topology::{build_topology, export_plantuml, TopologyResponse};
 use anyhow::{anyhow, Result};
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -218,6 +219,7 @@ struct NetworkInventoryResponse {
     routes: Vec<DiscoveredRoute>,
     vpns: Vec<DiscoveredOpenVpn>,
     router_clients: Vec<RouterClient>,
+    router_topology: Vec<RouterTopologyObservation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +286,18 @@ struct RouterClient {
     raw_line: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RouterTopologyObservation {
+    router_alias: String,
+    source: String,
+    local_interface: Option<String>,
+    remote_chassis: Option<String>,
+    remote_port: Option<String>,
+    mac_address: Option<String>,
+    vlan_id: Option<String>,
+    raw_line: String,
+}
+
 #[derive(Debug, Clone)]
 struct ParsedInterface {
     interface_name: String,
@@ -329,6 +343,17 @@ struct ParsedRouterClient {
     hostname: Option<String>,
     interface_name: Option<String>,
     expires_at: Option<String>,
+    raw_line: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRouterTopologyObservation {
+    source: String,
+    local_interface: Option<String>,
+    remote_chassis: Option<String>,
+    remote_port: Option<String>,
+    mac_address: Option<String>,
+    vlan_id: Option<String>,
     raw_line: String,
 }
 
@@ -409,6 +434,11 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
         .route("/api/auth/verify", post(post_verify))
         .route("/api/inventory", get(get_inventory))
         .route("/api/networks", get(networks))
+        .route("/api/topology", get(get_topology))
+        .route(
+            "/api/topology/export/plantuml",
+            get(export_topology_plantuml),
+        )
         .route("/api/summary", get(summary))
         .route("/api/validate", get(validate))
         .route("/api/config/preview", get(config_preview))
@@ -445,6 +475,7 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
         .route("/api/init", post(init_inventory))
         .route("/dashboard", get(spa_index))
         .route("/inventory", get(spa_index))
+        .route("/topology", get(spa_index))
         .route("/config", get(spa_index))
         .route("/validation", get(spa_index))
         .route("/settings", get(spa_index))
@@ -786,6 +817,124 @@ async fn networks(
     match load_network_inventory(&state.pool, &user.email).await {
         Ok(report) => Json(report).into_response(),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn get_topology(
+    State(state): State<AppState>,
+    Query(query): Query<AuthQuery>,
+) -> impl IntoResponse {
+    let Some(user) = authenticated_user(&state, query.email).await else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    match load_user_inventory(&state, &user.email, false).await {
+        Ok(inventory) => {
+            let mut topology = build_topology(&inventory);
+            if let Ok(report) = load_network_inventory(&state.pool, &user.email).await {
+                apply_observed_router_client_counts(&mut topology, &report);
+            }
+            Json(topology).into_response()
+        }
+        Err(err) => error(StatusCode::NOT_FOUND, err),
+    }
+}
+
+async fn export_topology_plantuml(
+    State(state): State<AppState>,
+    Query(query): Query<AuthQuery>,
+) -> impl IntoResponse {
+    let Some(user) = authenticated_user(&state, query.email).await else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    match load_user_inventory(&state, &user.email, false).await {
+        Ok(inventory) => {
+            let mut topology = build_topology(&inventory);
+            if let Ok(report) = load_network_inventory(&state.pool, &user.email).await {
+                apply_observed_router_client_counts(&mut topology, &report);
+            }
+            let puml = export_plantuml(&topology);
+            (
+                StatusCode::OK,
+                [("content-type", "text/plain; charset=utf-8")],
+                puml,
+            )
+                .into_response()
+        }
+        Err(err) => error(StatusCode::NOT_FOUND, err),
+    }
+}
+
+fn apply_observed_router_client_counts(
+    topology: &mut TopologyResponse,
+    report: &NetworkInventoryResponse,
+) {
+    let mut counts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let router_identifiers = topology
+        .nodes
+        .iter()
+        .filter(|node| node.node_type == "router")
+        .flat_map(|node| {
+            let metadata = node.metadata.as_object();
+            [
+                Some(node.label.clone()),
+                metadata
+                    .and_then(|m| m.get("ip"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                metadata
+                    .and_then(|m| m.get("hostname"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ]
+        })
+        .flatten()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for client in &report.router_clients {
+        if client.source == "bridge-fdb" {
+            continue;
+        }
+        let key = client.ip_address.as_deref().or(client.hostname.as_deref());
+        if key
+            .map(|value| router_identifiers.contains(&value.to_ascii_lowercase()))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let key = key
+            .or(client.mac_address.as_deref())
+            .unwrap_or(client.raw_line.as_str())
+            .to_string();
+        counts
+            .entry(client.router_alias.clone())
+            .or_default()
+            .insert(key);
+    }
+
+    for node in &mut topology.nodes {
+        if node.node_type != "router" {
+            continue;
+        }
+        let observed = counts.get(&node.label).map(BTreeSet::len).unwrap_or(0);
+        if let Some(metadata) = node.metadata.as_object_mut() {
+            let inventory_count = metadata
+                .get("connectedHostCount")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            let connected = if observed > 0 {
+                observed
+            } else {
+                inventory_count
+            };
+            metadata.insert(
+                "connectedHostCount".to_string(),
+                serde_json::json!(connected),
+            );
+            metadata.insert(
+                "observedClientCount".to_string(),
+                serde_json::json!(observed),
+            );
+        }
     }
 }
 
@@ -1242,13 +1391,32 @@ async fn ssh_host_groups(
     };
     match load_host_rows(&state.pool, &user.email, None).await {
         Ok(rows) => {
+            let mut exact_host: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut openwrt_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut subnet: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut similar: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in rows {
                 let id = row.get::<String, _>("id");
+                let alias = row.get::<String, _>("alias");
                 let host_name = row
                     .get::<Option<String>, _>("host_name")
                     .unwrap_or_default();
+                let endpoint_key = ssh_host_identity_key(&host_name, &alias);
+                if endpoint_key != "unknown" {
+                    exact_host
+                        .entry(endpoint_key.clone())
+                        .or_default()
+                        .push(id.clone());
+                }
+                let tags = row_tags(&row);
+                let distro = row.get::<Option<String>, _>("distro").unwrap_or_default();
+                if tags.iter().any(|tag| tag == "openwrt" || tag == "router") || distro == "openwrt"
+                {
+                    openwrt_identity
+                        .entry(endpoint_key)
+                        .or_default()
+                        .push(id.clone());
+                }
                 subnet
                     .entry(ipv4_subnet_key(&host_name))
                     .or_default()
@@ -1265,14 +1433,31 @@ async fn ssh_host_groups(
                 similar.entry(sig).or_default().push(id);
             }
             let groups =
-                subnet
+                openwrt_identity
                     .into_iter()
                     .filter(|(_, ids)| ids.len() > 1)
                     .map(|(key, ids)| HostGroup {
-                        label: format!("Subnet {key}"),
-                        key: format!("subnet:{key}"),
+                        label: format!("OpenWrt duplicate {key}"),
+                        key: format!("openwrt:{key}"),
                         host_ids: ids,
                     })
+                    .chain(exact_host.into_iter().filter(|(_, ids)| ids.len() > 1).map(
+                        |(key, ids)| HostGroup {
+                            label: format!("Same host {key}"),
+                            key: format!("host:{key}"),
+                            host_ids: ids,
+                        },
+                    ))
+                    .chain(
+                        subnet
+                            .into_iter()
+                            .filter(|(_, ids)| ids.len() > 1)
+                            .map(|(key, ids)| HostGroup {
+                                label: format!("Subnet {key}"),
+                                key: format!("subnet:{key}"),
+                                host_ids: ids,
+                            }),
+                    )
                     .chain(similar.into_iter().filter(|(_, ids)| ids.len() > 1).map(
                         |(key, ids)| HostGroup {
                             label: format!("Similar {key}"),
@@ -1481,10 +1666,14 @@ async fn run_probe_job(
     for row in rows {
         let id = row.get::<String, _>("id");
         match probe_row(&row).await {
-            Ok((os_release, distro)) => {
+            Ok((os_release, distro, probed_hostname, probed_machine_id)) => {
                 let mut tags = row_tags(&row);
+                let old_alias = row.get::<String, _>("alias");
                 tags.retain(|tag| tag != "cannot-login");
                 tags.insert("can-login".to_string());
+                if let Some(machine_id) = probed_machine_id.as_deref() {
+                    tags.insert(format!("machine-id:{machine_id}"));
+                }
                 if let Some(distro) = distro.as_deref() {
                     tags.insert(format!("distro:{distro}"));
                     if distro == "openwrt" {
@@ -1502,12 +1691,22 @@ async fn run_probe_job(
                 if distro.as_deref() == Some("openwrt") {
                     let _ = collect_openwrt_clients(&pool, &owner_email, &row).await;
                 }
+                let alias_update =
+                    choose_probed_alias(&pool, &owner_email, &row, probed_hostname.as_deref())
+                        .await
+                        .unwrap_or_else(|| old_alias.clone());
+                if alias_update != old_alias {
+                    tags.insert(format!("alias:{old_alias}"));
+                }
                 let _ = sqlx::query(
-                    "UPDATE ssh_host_entries SET tags_json = ?, last_success_at = CURRENT_TIMESTAMP, os_release = ?, distro = ? WHERE owner_email = ? AND id = ?",
+                    "UPDATE ssh_host_entries SET alias = ?, tags_json = ?, last_success_at = CURRENT_TIMESTAMP, os_release = ?, distro = ?, probed_hostname = ?, probed_machine_id = ? WHERE owner_email = ? AND id = ?",
                 )
+                .bind(alias_update)
                 .bind(serde_json::to_string(&tags.into_iter().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".to_string()))
                 .bind(os_release)
                 .bind(distro)
+                .bind(probed_hostname)
+                .bind(probed_machine_id)
                 .bind(&owner_email)
                 .bind(id)
                 .execute(&pool)
@@ -1971,7 +2170,7 @@ async fn load_user_inventory(
         " AND archived_at IS NULL"
     };
     let host_rows = sqlx::query(&format!(
-        "SELECT id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, distro, archived_at
+        "SELECT id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, distro, probed_hostname, probed_machine_id, archived_at
          FROM ssh_host_entries WHERE owner_email = ?{archived_clause} ORDER BY source_label, alias"
     ))
     .bind(owner_email)
@@ -1984,7 +2183,12 @@ async fn load_user_inventory(
         let identity_file = row.get::<Option<String>, _>("identity_file");
         let identity_name = identity_file.as_deref().map(identity_name_from_path);
         let source_label = row.get::<String, _>("source_label");
+        let probed_hostname = row.get::<Option<String>, _>("probed_hostname");
+        let probed_machine_id = row.get::<Option<String>, _>("probed_machine_id");
         let mut tags = row_tags(&row).into_iter().collect::<Vec<_>>();
+        if let Some(machine_id) = probed_machine_id.as_deref() {
+            tags.push(format!("machine-id:{machine_id}"));
+        }
         tags.extend([
             "imported".to_string(),
             format!("source:{source_label}"),
@@ -2002,9 +2206,10 @@ async fn load_user_inventory(
         } else {
             ""
         };
+        let aliases = display_aliases_for_host(&alias, probed_hostname.as_deref(), &tags);
         inventory.hosts.push(crate::inventory::Host {
             name: row.get::<String, _>("id"),
-            aliases: vec![alias],
+            aliases,
             host_name: row.get::<Option<String>, _>("host_name"),
             network: Some(source_label.clone()),
             users: ssh_user
@@ -2023,13 +2228,17 @@ async fn load_user_inventory(
             proxy_jump: row.get::<Option<String>, _>("proxy_jump"),
             tags,
             notes: Some(format!(
-                "Imported from SSH config. Last success: {}. Last failure: {}. Distro: {}.{}",
+                "Imported from SSH config. Last success: {}. Last failure: {}. Distro: {}.{}{}",
                 row.get::<Option<String>, _>("last_success_at")
                     .unwrap_or_else(|| "-".to_string()),
                 row.get::<Option<String>, _>("last_failure_at")
                     .unwrap_or_else(|| "-".to_string()),
                 row.get::<Option<String>, _>("distro")
                     .unwrap_or_else(|| "-".to_string()),
+                format!(
+                    " Probed hostname: {}.",
+                    probed_hostname.as_deref().unwrap_or("-")
+                ),
                 suggested_action
             )),
             trust_status: "imported".to_string(),
@@ -2139,6 +2348,10 @@ async fn load_user_inventory(
 
     for host in &inventory.hosts {
         if host.tags.iter().any(|tag| tag == "openwrt") {
+            let mut router_tags = host.tags.clone();
+            router_tags.push(format!("host-id:{}", host.name));
+            router_tags.sort();
+            router_tags.dedup();
             inventory.routers.push(crate::inventory::Router {
                 name: host
                     .aliases
@@ -2158,7 +2371,7 @@ async fn load_user_inventory(
                 lan_interfaces: vec![],
                 wan_interfaces: vec![],
                 packages: vec![],
-                tags: host.tags.clone(),
+                tags: router_tags,
                 notes: Some("Detected from /etc/os-release during SSH probe.".to_string()),
             });
         }
@@ -2363,11 +2576,35 @@ async fn load_network_inventory(
         })
         .collect();
 
+    let topology_rows = sqlx::query(
+        "SELECT router_alias, source, local_interface, remote_chassis, remote_port, mac_address, vlan_id, raw_line
+         FROM router_topology_observations
+         WHERE owner_email = ?
+         ORDER BY router_alias, source, local_interface, remote_chassis, remote_port",
+    )
+    .bind(owner_email)
+    .fetch_all(pool)
+    .await?;
+    let router_topology = topology_rows
+        .into_iter()
+        .map(|row| RouterTopologyObservation {
+            router_alias: row.get::<String, _>("router_alias"),
+            source: row.get::<String, _>("source"),
+            local_interface: row.get::<Option<String>, _>("local_interface"),
+            remote_chassis: row.get::<Option<String>, _>("remote_chassis"),
+            remote_port: row.get::<Option<String>, _>("remote_port"),
+            mac_address: row.get::<Option<String>, _>("mac_address"),
+            vlan_id: row.get::<Option<String>, _>("vlan_id"),
+            raw_line: row.get::<String, _>("raw_line"),
+        })
+        .collect();
+
     Ok(NetworkInventoryResponse {
         networks,
         routes,
         vpns,
         router_clients,
+        router_topology,
     })
 }
 
@@ -2636,7 +2873,7 @@ async fn load_host_rows(
     owner_email: &str,
     ids: Option<&[String]>,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>> {
-    let base = "SELECT id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, archived_at FROM ssh_host_entries WHERE owner_email = ?";
+    let base = "SELECT id, source_id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, probed_hostname, archived_at FROM ssh_host_entries WHERE owner_email = ?";
     if let Some(ids) = ids {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -2695,10 +2932,142 @@ fn ipv4_subnet_key(host: &str) -> String {
     }
 }
 
-async fn probe_row(row: &sqlx::sqlite::SqliteRow) -> Result<(String, Option<String>)> {
+fn ssh_host_identity_key(host_name: &str, alias: &str) -> String {
+    let value = if host_name.trim().is_empty() {
+        alias
+    } else {
+        host_name
+    };
+    let normalized = value
+        .trim()
+        .trim_start_matches("ssh://")
+        .trim_matches(['[', ']'])
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        "unknown".to_string()
+    } else {
+        normalized
+    }
+}
+
+async fn probe_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<(String, Option<String>, Option<String>, Option<String>)> {
     let output = ssh_row_command(row, "cat /etc/os-release 2>/dev/null || uname -a").await?;
     let distro = parse_os_release_id(&output);
-    Ok((output, distro))
+    let hostname_output = ssh_row_command(
+        row,
+        "(uci -q get system.@system[0].hostname 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null) | head -n 1",
+    )
+    .await
+    .unwrap_or_default();
+    let probed_hostname = normalize_probed_hostname(&hostname_output);
+    let machine_id_output = ssh_row_command(
+        row,
+        "(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null) | head -n 1",
+    )
+    .await
+    .unwrap_or_default();
+    let probed_machine_id = normalize_machine_id(&machine_id_output);
+    Ok((output, distro, probed_hostname, probed_machine_id))
+}
+
+async fn choose_probed_alias(
+    pool: &SqlitePool,
+    owner_email: &str,
+    row: &sqlx::sqlite::SqliteRow,
+    probed_hostname: Option<&str>,
+) -> Option<String> {
+    let hostname = probed_hostname?.trim();
+    if !is_safe_ssh_alias(hostname) {
+        return None;
+    }
+    let id = row.get::<String, _>("id");
+    let source_id = match row.try_get::<String, _>("source_id") {
+        Ok(source_id) => source_id,
+        Err(_) => sqlx::query_scalar::<_, String>(
+            "SELECT source_id FROM ssh_host_entries WHERE owner_email = ? AND id = ?",
+        )
+        .bind(owner_email)
+        .bind(&id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()?,
+    };
+    let existing = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT id FROM ssh_host_entries WHERE owner_email = ? AND source_id = ? AND alias = ? AND id != ? LIMIT 1",
+    )
+    .bind(owner_email)
+    .bind(source_id)
+    .bind(hostname)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if existing.is_some() {
+        None
+    } else {
+        Some(hostname.to_string())
+    }
+}
+
+fn normalize_probed_hostname(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| is_safe_ssh_alias(line))
+        .map(str::to_string)
+}
+
+fn normalize_machine_id(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && line.len() <= 128
+                && line
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        })
+        .map(str::to_string)
+}
+
+fn display_aliases_for_host(
+    alias: &str,
+    probed_hostname: Option<&str>,
+    tags: &[String],
+) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(hostname) = probed_hostname {
+        aliases.push(hostname.to_string());
+    }
+    aliases.push(alias.to_string());
+    aliases.extend(
+        tags.iter()
+            .filter_map(|tag| tag.strip_prefix("alias:").map(str::to_string)),
+    );
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+fn is_safe_ssh_alias(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
 async fn ssh_row_command(row: &sqlx::sqlite::SqliteRow, remote_command: &str) -> Result<String> {
@@ -2808,11 +3177,29 @@ async fn collect_network_snapshot(
     let arp = ssh_row_command(row, "arp -an 2>/dev/null || ip neigh 2>/dev/null || true")
         .await
         .unwrap_or_default();
+    let bridge_fdb = ssh_row_command(
+        row,
+        "bridge fdb show 2>/dev/null || for b in $(ls /sys/class/net 2>/dev/null | grep '^br'); do brctl showmacs \"$b\" 2>/dev/null; done || true",
+    )
+    .await
+    .unwrap_or_default();
+    let bridge_vlan = ssh_row_command(
+        row,
+        "(bridge vlan show 2>/dev/null; ip -d link show 2>/dev/null; uci show network 2>/dev/null | grep -E 'vlan|device|ifname|ports' || true; swconfig dev switch0 show 2>/dev/null || true) || true",
+    )
+    .await
+    .unwrap_or_default();
+    let lldp = ssh_row_command(
+        row,
+        "(lldpcli -f keyvalue show neighbors 2>/dev/null || lldpctl 2>/dev/null || true)",
+    )
+    .await
+    .unwrap_or_default();
     let host_entry_id = row.get::<String, _>("id");
     let host_alias = row.get::<String, _>("alias");
     sqlx::query(
-        "INSERT INTO host_network_snapshots (id, owner_email, host_entry_id, host_alias, ip_addr_output, ip_route_output, arp_output)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO host_network_snapshots (id, owner_email, host_entry_id, host_alias, ip_addr_output, ip_route_output, arp_output, bridge_fdb_output, bridge_vlan_output, lldp_output)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(owner_email)
@@ -2821,6 +3208,9 @@ async fn collect_network_snapshot(
     .bind(&ip_addr)
     .bind(&ip_route)
     .bind(&arp)
+    .bind(&bridge_fdb)
+    .bind(&bridge_vlan)
+    .bind(&lldp)
     .execute(pool)
     .await?;
 
@@ -2945,6 +3335,13 @@ async fn collect_openwrt_clients(
         .bind(&router_entry_id)
         .execute(pool)
         .await?;
+    sqlx::query(
+        "DELETE FROM router_topology_observations WHERE owner_email = ? AND router_entry_id = ?",
+    )
+    .bind(owner_email)
+    .bind(&router_entry_id)
+    .execute(pool)
+    .await?;
     for client in parse_openwrt_clients(&output) {
         sqlx::query(
             "INSERT INTO router_clients (id, owner_email, router_entry_id, router_alias, source, ip_address, mac_address, hostname, interface_name, expires_at, raw_line)
@@ -2962,6 +3359,25 @@ async fn collect_openwrt_clients(
         .bind(&client.interface_name)
         .bind(&client.expires_at)
         .bind(&client.raw_line)
+        .execute(pool)
+        .await?;
+    }
+    for observation in parse_openwrt_topology_observations(&output) {
+        sqlx::query(
+            "INSERT INTO router_topology_observations (id, owner_email, router_entry_id, router_alias, source, local_interface, remote_chassis, remote_port, mac_address, vlan_id, raw_line)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(owner_email)
+        .bind(&router_entry_id)
+        .bind(&router_alias)
+        .bind(&observation.source)
+        .bind(&observation.local_interface)
+        .bind(&observation.remote_chassis)
+        .bind(&observation.remote_port)
+        .bind(&observation.mac_address)
+        .bind(&observation.vlan_id)
+        .bind(&observation.raw_line)
         .execute(pool)
         .await?;
     }
@@ -2994,6 +3410,18 @@ cat /tmp/hosts/odhcpd 2>/dev/null || true
 cat /tmp/odhcpd/dhcp.leases 2>/dev/null || true
 echo "__NETWARD_NEIGH__"
 ip neigh show 2>/dev/null || arp -an 2>/dev/null || true
+echo "__NETWARD_BRIDGE_FDB__"
+bridge fdb show 2>/dev/null || for b in $(ls /sys/class/net 2>/dev/null | grep '^br'); do brctl showmacs "$b" 2>/dev/null; done || true
+echo "__NETWARD_BRIDGE_VLAN__"
+bridge vlan show 2>/dev/null || true
+echo "__NETWARD_IP_LINK_DETAIL__"
+ip -d link show 2>/dev/null || true
+echo "__NETWARD_UCI_NETWORK__"
+uci show network 2>/dev/null | grep -E 'vlan|device|ifname|ports|vid|proto' || true
+echo "__NETWARD_SWITCH__"
+swconfig dev switch0 show 2>/dev/null || true
+echo "__NETWARD_LLDP__"
+lldpcli -f keyvalue show neighbors 2>/dev/null || lldpctl 2>/dev/null || true
 "#;
 
 fn parse_openvpn_inventory(output: &str) -> Vec<ParsedOpenVpn> {
@@ -3047,6 +3475,18 @@ fn parse_openwrt_clients(output: &str) -> Vec<ParsedRouterClient> {
                 section = "neigh";
                 continue;
             }
+            "__NETWARD_BRIDGE_FDB__" => {
+                section = "bridge-fdb";
+                continue;
+            }
+            "__NETWARD_BRIDGE_VLAN__"
+            | "__NETWARD_IP_LINK_DETAIL__"
+            | "__NETWARD_UCI_NETWORK__"
+            | "__NETWARD_SWITCH__"
+            | "__NETWARD_LLDP__" => {
+                section = "topology";
+                continue;
+            }
             _ if trimmed.is_empty() => continue,
             _ => {}
         }
@@ -3054,6 +3494,7 @@ fn parse_openwrt_clients(output: &str) -> Vec<ParsedRouterClient> {
             "dhcp" => parse_openwrt_dhcp_lease(trimmed),
             "odhcpd" => parse_openwrt_odhcpd_lease(trimmed),
             "neigh" => parse_neighbor_client(trimmed),
+            "bridge-fdb" => parse_bridge_fdb_client(trimmed),
             _ => None,
         };
         if let Some(client) = parsed {
@@ -3061,6 +3502,60 @@ fn parse_openwrt_clients(output: &str) -> Vec<ParsedRouterClient> {
         }
     }
     clients
+}
+
+fn parse_openwrt_topology_observations(output: &str) -> Vec<ParsedRouterTopologyObservation> {
+    let mut section = "";
+    let mut observations = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        match trimmed {
+            "__NETWARD_BRIDGE_FDB__" => {
+                section = "bridge-fdb";
+                continue;
+            }
+            "__NETWARD_BRIDGE_VLAN__" => {
+                section = "bridge-vlan";
+                continue;
+            }
+            "__NETWARD_IP_LINK_DETAIL__" => {
+                section = "ip-link-detail";
+                continue;
+            }
+            "__NETWARD_UCI_NETWORK__" => {
+                section = "uci-network";
+                continue;
+            }
+            "__NETWARD_SWITCH__" => {
+                section = "switch";
+                continue;
+            }
+            "__NETWARD_LLDP__" => {
+                section = "lldp";
+                continue;
+            }
+            "__NETWARD_DHCP_LEASES__" | "__NETWARD_ODHCPD_LEASES__" | "__NETWARD_NEIGH__" => {
+                section = "";
+                continue;
+            }
+            _ if trimmed.is_empty() => continue,
+            _ => {}
+        }
+
+        let observation = match section {
+            "bridge-fdb" => parse_bridge_fdb_observation(trimmed),
+            "bridge-vlan" => parse_bridge_vlan_observation(trimmed),
+            "ip-link-detail" => parse_raw_topology_observation("ip-link-detail", trimmed),
+            "uci-network" => parse_raw_topology_observation("uci-network", trimmed),
+            "switch" => parse_switch_observation(trimmed),
+            "lldp" => parse_lldp_observation(trimmed),
+            _ => None,
+        };
+        if let Some(observation) = observation {
+            observations.push(observation);
+        }
+    }
+    observations
 }
 
 fn parse_openwrt_dhcp_lease(line: &str) -> Option<ParsedRouterClient> {
@@ -3158,6 +3653,148 @@ fn parse_neighbor_client(line: &str) -> Option<ParsedRouterClient> {
         });
     }
     None
+}
+
+fn parse_bridge_fdb_client(line: &str) -> Option<ParsedRouterClient> {
+    let parts = line.split_whitespace().collect::<Vec<_>>();
+    let mac = parts.iter().find(|part| looks_like_mac(part))?;
+    let local = line.to_ascii_lowercase();
+    if local.contains("self permanent") || local.contains("permanent self") {
+        return None;
+    }
+    Some(ParsedRouterClient {
+        source: "bridge-fdb".to_string(),
+        ip_address: None,
+        mac_address: Some(mac.to_ascii_lowercase()),
+        hostname: None,
+        interface_name: token_after(&parts, "dev")
+            .or_else(|| {
+                parts
+                    .first()
+                    .copied()
+                    .filter(|first| !looks_like_mac(first))
+            })
+            .map(str::to_string),
+        expires_at: None,
+        raw_line: line.to_string(),
+    })
+}
+
+fn parse_bridge_fdb_observation(line: &str) -> Option<ParsedRouterTopologyObservation> {
+    let parts = line.split_whitespace().collect::<Vec<_>>();
+    let mac = parts
+        .iter()
+        .find(|part| looks_like_mac(part))
+        .map(|value| value.to_ascii_lowercase());
+    Some(ParsedRouterTopologyObservation {
+        source: "bridge-fdb".to_string(),
+        local_interface: token_after(&parts, "dev")
+            .or_else(|| {
+                parts
+                    .first()
+                    .copied()
+                    .filter(|first| !looks_like_mac(first))
+            })
+            .map(str::to_string),
+        remote_chassis: None,
+        remote_port: None,
+        mac_address: mac,
+        vlan_id: token_after(&parts, "vlan").map(str::to_string),
+        raw_line: line.to_string(),
+    })
+}
+
+fn parse_bridge_vlan_observation(line: &str) -> Option<ParsedRouterTopologyObservation> {
+    let parts = line.split_whitespace().collect::<Vec<_>>();
+    let vlan_id = parts
+        .iter()
+        .position(|part| *part == "vid")
+        .and_then(|idx| parts.get(idx + 1))
+        .or_else(|| {
+            parts
+                .iter()
+                .find(|part| part.chars().all(|ch| ch.is_ascii_digit()))
+        })
+        .map(|value| (*value).to_string());
+    Some(ParsedRouterTopologyObservation {
+        source: "bridge-vlan".to_string(),
+        local_interface: parts.first().map(|value| (*value).to_string()),
+        remote_chassis: None,
+        remote_port: None,
+        mac_address: None,
+        vlan_id,
+        raw_line: line.to_string(),
+    })
+}
+
+fn parse_switch_observation(line: &str) -> Option<ParsedRouterTopologyObservation> {
+    parse_raw_topology_observation("switch", line)
+}
+
+fn parse_lldp_observation(line: &str) -> Option<ParsedRouterTopologyObservation> {
+    if line.starts_with("lldp.") {
+        let parts = line.split(['.', '=']).collect::<Vec<_>>();
+        let local_interface = parts.get(1).map(|value| (*value).to_string());
+        let remote_chassis = line
+            .split_once("chassis.name=")
+            .map(|(_, value)| value.to_string())
+            .or_else(|| {
+                line.split_once("chassis.mac=")
+                    .map(|(_, value)| value.to_string())
+            });
+        let remote_port = line
+            .split_once("port.descr=")
+            .map(|(_, value)| value.to_string())
+            .or_else(|| {
+                line.split_once("port.id=")
+                    .map(|(_, value)| value.to_string())
+            });
+        return Some(ParsedRouterTopologyObservation {
+            source: "lldp".to_string(),
+            local_interface,
+            remote_chassis,
+            remote_port,
+            mac_address: line
+                .split(|ch: char| ch.is_whitespace() || ch == '=')
+                .find(|part| looks_like_mac(part))
+                .map(|value| value.to_ascii_lowercase()),
+            vlan_id: None,
+            raw_line: line.to_string(),
+        });
+    }
+    parse_raw_topology_observation("lldp", line)
+}
+
+fn parse_raw_topology_observation(
+    source: &str,
+    line: &str,
+) -> Option<ParsedRouterTopologyObservation> {
+    Some(ParsedRouterTopologyObservation {
+        source: source.to_string(),
+        local_interface: line
+            .split_whitespace()
+            .find(|part| {
+                part.starts_with("br-")
+                    || part.starts_with("eth")
+                    || part.starts_with("lan")
+                    || part.starts_with("wan")
+            })
+            .map(|value| value.trim_end_matches(':').to_string()),
+        remote_chassis: None,
+        remote_port: None,
+        mac_address: line
+            .split_whitespace()
+            .find(|part| looks_like_mac(part.trim_matches(',')))
+            .map(|value| value.trim_matches(',').to_ascii_lowercase()),
+        vlan_id: line
+            .split_whitespace()
+            .find_map(|part| {
+                part.strip_prefix("vid:")
+                    .or_else(|| part.strip_prefix("vlan:"))
+            })
+            .map(str::to_string),
+        raw_line: line.to_string(),
+    })
 }
 
 fn looks_like_mac(value: &str) -> bool {

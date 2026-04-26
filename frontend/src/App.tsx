@@ -56,6 +56,7 @@ import {
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from './AuthContext';
+import { TopologyPage } from './pages/TopologyPage';
 
 const { Header, Content, Footer } = Layout;
 const { Title, Paragraph, Text } = Typography;
@@ -63,6 +64,7 @@ const PATH_TO_KEY: Record<string, string> = {
   '/': 'dashboard',
   '/dashboard': 'dashboard',
   '/inventory': 'inventory',
+  '/topology': 'networks',
   '/config': 'settings',
   '/networks': 'networks',
   '/validation': 'validation',
@@ -95,6 +97,7 @@ type NetworkReport = {
   routes: Array<Record<string, any>>;
   vpns: Array<Record<string, any>>;
   router_clients: Array<Record<string, any>>;
+  router_topology: Array<Record<string, any>>;
 };
 type Summary = {
   networks: number;
@@ -146,7 +149,7 @@ const App: React.FC = () => {
   const { user, loading: authLoading, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
   const [active, setActive] = useState(PATH_TO_KEY[window.location.pathname] || 'dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
-  const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [] });
+  const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
   const [summary, setSummary] = useState<Summary | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [problemReports, setProblemReports] = useState<ProblemReport[]>([]);
@@ -167,7 +170,7 @@ const App: React.FC = () => {
 
       if (!user) {
         setInventory(emptyInventory);
-        setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [] });
+        setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
         setConfig('');
         setDiff('');
         setSettings(null);
@@ -183,7 +186,7 @@ const App: React.FC = () => {
         axios.get('/api/problem-reports', { params: authParams() }),
       ]);
       setInventory(inventoryRes.data);
-      setNetworkReport(networkRes.data || { networks: [], routes: [], vpns: [], router_clients: [] });
+      setNetworkReport(networkRes.data || { networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
       setConfig(previewRes.data.config || '');
       setDiff(diffRes.data.diff || '');
       setProblemReports(reportsRes.data.reports || []);
@@ -494,17 +497,25 @@ function Dashboard({
                   pagination={false}
                   dataSource={[...inventory.hosts, ...inventory.routers].slice(0, 8)}
                   columns={[
-                    { title: t('name'), dataIndex: 'name' },
                     { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || row.hostname || '-' },
                     { title: t('networks'), dataIndex: 'network', render: (v) => v || '-' },
                     { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
                   ]}
+                  expandable={{
+                    expandedRowRender: (row) => (
+                      <Space direction="vertical" style={{ width: '100%' }}>
+                        <Text><strong>{t('name')}:</strong> {row.name || '-'}</Text>
+                        {row.aliases?.length && <Text><strong>{t('alias')}:</strong> {row.aliases.join(', ')}</Text>}
+                        {row.notes && <Text>{row.notes}</Text>}
+                      </Space>
+                    ),
+                  }}
                 />
               </Card>
             )}
           </Space>
         </Col>
-        <Col xs={24} lg={9}>
+        <Col xs={24} lg={15}>
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
             {!isGuest && (
               <Card title={isAdmin ? t('all_problem_reports') : t('my_problem_reports')} className="soft-card table-card">
@@ -512,15 +523,17 @@ function Dashboard({
                   size="small"
                   rowKey="id"
                   pagination={{ pageSize: 4 }}
+                  scroll={{ x: 720 }}
                   dataSource={reports.slice(0, 20)}
                   columns={[
-                    ...(isAdmin ? [{ title: t('user'), dataIndex: 'owner_email', ellipsis: true, render: (v: string) => v || t('guest_view') }] : []),
-                    { title: t('report_subject'), dataIndex: 'subject', ellipsis: true },
-                    { title: t('status'), dataIndex: 'status', render: (v: string) => <Tag color={reportStatusColor(v)}>{displayReportStatus(v, t)}</Tag> },
+                    ...(isAdmin ? [{ title: t('user'), dataIndex: 'owner_email', ellipsis: true, width: 160, render: (v: string) => v || t('guest_view') }] : []),
+                    { title: t('report_subject'), dataIndex: 'subject', ellipsis: true, width: 190 },
+                    { title: t('status'), dataIndex: 'status', width: 110, render: (v: string) => <Tag color={reportStatusColor(v)}>{displayReportStatus(v, t)}</Tag> },
                     ...(isAdmin ? [{
                       title: t('suggested_action'),
+                      width: 250,
                       render: (_: unknown, row: ProblemReport) => (
-                        <Space>
+                        <Space wrap>
                           <Button size="small" onClick={() => updateReport(row, 'read')}>{t('mark_read')}</Button>
                           <Button size="small" onClick={() => updateReport(row, 'handled')}>{t('mark_handled')}</Button>
                         </Space>
@@ -1167,90 +1180,24 @@ function NetworksView({ report }: { report: NetworkReport }) {
           key: 'topology',
           label: t('network_topology'),
           children: (
-            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <Card className="soft-card">
-                <Space wrap>
-                  <Select
-                    value={familyFilter}
-                    onChange={setFamilyFilter}
-                    options={[
-                      { value: 'all', label: t('all_networks') },
-                      { value: 'ipv4', label: 'IPv4' },
-                      { value: 'ipv6', label: 'IPv6' },
-                    ]}
-                    style={{ width: 160 }}
-                  />
-                  <Text type="secondary">{t('network_identity_hint')}</Text>
-                </Space>
-              </Card>
-              <Card title={t('network_topology')} className="soft-card">
-                <NetworkTopologyGraph networks={networks} routes={defaultRoutes} vpns={report.vpns || []} />
-              </Card>
-              <Card title={t('topology_table')} className="soft-card">
-                <div className="topology-list">
-                  {networks.map((network) => (
-                    <div className="topology-row" key={network.key}>
-                      <div className="topology-network">
-                        <Text strong>{network.network_cidr}</Text>
-                        <Space wrap size={4}>
-                          <Tag color={network.ip_family === 'ipv6' ? 'geekblue' : 'blue'}>{network.ip_family?.toUpperCase()}</Tag>
-                          {(network.interface_kinds || []).map((kind: string) => <Tag key={kind} color={networkKindColor(kind)}>{displayNetworkKind(kind, t)}</Tag>)}
-                          {(network.address_sources || []).map((source: string) => <Tag key={source} color={source === 'dynamic' ? 'green' : 'gold'}>{displayAddressSource(source, t)}</Tag>)}
-                        </Space>
-                      </div>
-                      <div className="topology-link" />
-                      <div className="topology-gateway">
-                        <Text>{t('default_gateway')}</Text>
-                        <Text strong>{network.gateway_ip || '-'}</Text>
-                        <Text type="secondary">{network.gateway_mac || t('gateway_mac_unknown')}</Text>
-                      </div>
-                      <div className="topology-link" />
-                      <div className="topology-hosts">
-                        {(network.hosts || []).slice(0, 8).map((host: any) => (
-                          <Tag key={`${host.host_id}-${host.interface_name}-${host.ip_cidr}`} color={networkKindColor(host.interface_kind)}>
-                            {host.host_alias} · {host.interface_name} · {host.ip_cidr || '-'}
-                          </Tag>
-                        ))}
-                        {(network.hosts || []).length > 8 && <Tag>{`+${network.hosts.length - 8}`}</Tag>}
-                      </div>
-                    </div>
-                  ))}
-                  {!networks.length && <Text type="secondary">{t('no_network_probe_data')}</Text>}
-                </div>
-              </Card>
-              <Card title={t('known_networks')} className="soft-card table-card">
-                <Table
-                  size="small"
-                  rowKey="key"
-                  dataSource={networks}
-                  columns={[
-                    { title: t('subnet'), dataIndex: 'network_cidr' },
-                    { title: t('type'), dataIndex: 'ip_family', render: (v) => String(v || '-').toUpperCase() },
-                    { title: t('default_gateway'), dataIndex: 'gateway_ip', render: (v) => v || '-' },
-                    { title: t('gateway_mac'), dataIndex: 'gateway_mac', render: (v) => v || '-' },
-                    { title: t('hosts'), dataIndex: 'host_count' },
-                    { title: t('interfaces'), dataIndex: 'interface_count' },
-                    { title: t('addressing'), dataIndex: 'address_sources', render: (items?: string[]) => <TagList tags={(items || []).map((v) => `addr:${v}`)} /> },
-                    { title: t('interfaces'), dataIndex: 'interface_kinds', render: (items?: string[]) => <TagList tags={(items || []).map((v) => `if:${v}`)} /> },
-                  ]}
-                />
-              </Card>
-              <Card title={t('default_routes')} className="soft-card table-card">
-                <Table
-                  size="small"
-                  rowKey={(row) => `${row.host_alias}-${row.ip_family}-${row.interface_name}-${row.gateway_ip}`}
-                  dataSource={defaultRoutes}
-                  columns={[
-                    { title: t('host'), dataIndex: 'host_alias' },
-                    { title: t('type'), dataIndex: 'ip_family', render: (v) => String(v || '-').toUpperCase() },
-                    { title: t('interface'), dataIndex: 'interface_name', render: (v) => v || '-' },
-                    { title: t('default_gateway'), dataIndex: 'gateway_ip', render: (v) => v || '-' },
-                    { title: t('gateway_mac'), dataIndex: 'gateway_mac', render: (v) => v || '-' },
-                    { title: t('link_type'), dataIndex: 'route_kind', render: (v) => v ? displayNetworkKind(v, t) : '-' },
-                  ]}
-                />
-              </Card>
-            </Space>
+            <Tabs
+              defaultActiveKey="graph"
+              items={[
+                { key: 'graph', label: t('topology_graph'), children: <TopologyPage embedded /> },
+                {
+                  key: 'list',
+                  label: t('topology_table'),
+                  children: (
+                    <NetworkTopologyList
+                      networks={networks}
+                      defaultRoutes={defaultRoutes}
+                      familyFilter={familyFilter}
+                      setFamilyFilter={setFamilyFilter}
+                    />
+                  ),
+                },
+              ]}
+            />
           ),
         },
         {
@@ -1263,8 +1210,110 @@ function NetworksView({ report }: { report: NetworkReport }) {
           label: t('router_clients'),
           children: <RouterClientsView rows={report.router_clients || []} />,
         },
+        {
+          key: 'router-topology',
+          label: t('router_topology_observations'),
+          children: <RouterTopologyObservationsView rows={report.router_topology || []} />,
+        },
       ]}
     />
+  );
+}
+
+function NetworkTopologyList({
+  networks,
+  defaultRoutes,
+  familyFilter,
+  setFamilyFilter,
+}: {
+  networks: Array<Record<string, any>>;
+  defaultRoutes: Array<Record<string, any>>;
+  familyFilter: string;
+  setFamilyFilter: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Card className="soft-card">
+        <Space wrap>
+          <Select
+            value={familyFilter}
+            onChange={setFamilyFilter}
+            options={[
+              { value: 'all', label: t('all_networks') },
+              { value: 'ipv4', label: 'IPv4' },
+              { value: 'ipv6', label: 'IPv6' },
+            ]}
+            style={{ width: 160 }}
+          />
+          <Text type="secondary">{t('network_identity_hint')}</Text>
+        </Space>
+      </Card>
+      <Card title={t('topology_table')} className="soft-card">
+        <div className="topology-list">
+          {networks.map((network) => (
+            <div className="topology-row" key={network.key}>
+              <div className="topology-network">
+                <Text strong>{network.network_cidr}</Text>
+                <Space wrap size={4}>
+                  <Tag color={network.ip_family === 'ipv6' ? 'geekblue' : 'blue'}>{network.ip_family?.toUpperCase()}</Tag>
+                  {(network.interface_kinds || []).map((kind: string) => <Tag key={kind} color={networkKindColor(kind)}>{displayNetworkKind(kind, t)}</Tag>)}
+                  {(network.address_sources || []).map((source: string) => <Tag key={source} color={source === 'dynamic' ? 'green' : 'gold'}>{displayAddressSource(source, t)}</Tag>)}
+                </Space>
+              </div>
+              <div className="topology-link" />
+              <div className="topology-gateway">
+                <Text>{t('default_gateway')}</Text>
+                <Text strong>{network.gateway_ip || '-'}</Text>
+                <Text type="secondary">{network.gateway_mac || t('gateway_mac_unknown')}</Text>
+              </div>
+              <div className="topology-link" />
+              <div className="topology-hosts">
+                {(network.hosts || []).slice(0, 8).map((host: any) => (
+                  <Tag key={`${host.host_id}-${host.interface_name}-${host.ip_cidr}`} color={networkKindColor(host.interface_kind)}>
+                    {host.host_alias} · {host.interface_name} · {host.ip_cidr || '-'}
+                  </Tag>
+                ))}
+                {(network.hosts || []).length > 8 && <Tag>{`+${network.hosts.length - 8}`}</Tag>}
+              </div>
+            </div>
+          ))}
+          {!networks.length && <Text type="secondary">{t('no_network_probe_data')}</Text>}
+        </div>
+      </Card>
+      <Card title={t('known_networks')} className="soft-card table-card">
+        <Table
+          size="small"
+          rowKey="key"
+          dataSource={networks}
+          columns={[
+            { title: t('subnet'), dataIndex: 'network_cidr' },
+            { title: t('type'), dataIndex: 'ip_family', render: (v) => String(v || '-').toUpperCase() },
+            { title: t('default_gateway'), dataIndex: 'gateway_ip', render: (v) => v || '-' },
+            { title: t('gateway_mac'), dataIndex: 'gateway_mac', render: (v) => v || '-' },
+            { title: t('hosts'), dataIndex: 'host_count' },
+            { title: t('interfaces'), dataIndex: 'interface_count' },
+            { title: t('addressing'), dataIndex: 'address_sources', render: (items?: string[]) => <TagList tags={(items || []).map((v) => `addr:${v}`)} /> },
+            { title: t('interfaces'), dataIndex: 'interface_kinds', render: (items?: string[]) => <TagList tags={(items || []).map((v) => `if:${v}`)} /> },
+          ]}
+        />
+      </Card>
+      <Card title={t('default_routes')} className="soft-card table-card">
+        <Table
+          size="small"
+          rowKey={(row) => `${row.host_alias}-${row.ip_family}-${row.interface_name}-${row.gateway_ip}`}
+          dataSource={defaultRoutes}
+          columns={[
+            { title: t('host'), dataIndex: 'host_alias' },
+            { title: t('type'), dataIndex: 'ip_family', render: (v) => String(v || '-').toUpperCase() },
+            { title: t('interface'), dataIndex: 'interface_name', render: (v) => v || '-' },
+            { title: t('default_gateway'), dataIndex: 'gateway_ip', render: (v) => v || '-' },
+            { title: t('gateway_mac'), dataIndex: 'gateway_mac', render: (v) => v || '-' },
+            { title: t('link_type'), dataIndex: 'route_kind', render: (v) => v ? displayNetworkKind(v, t) : '-' },
+          ]}
+        />
+      </Card>
+    </Space>
   );
 }
 
@@ -1363,6 +1412,32 @@ function RouterClientsView({ rows }: { rows: Array<Record<string, any>> }) {
         />
       </Card>
       {!rows.length && <Alert type="info" showIcon message={t('no_router_clients')} />}
+    </Space>
+  );
+}
+
+function RouterTopologyObservationsView({ rows }: { rows: Array<Record<string, any>> }) {
+  const { t } = useTranslation();
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Card title={t('router_topology_observations')} className="soft-card table-card">
+        <Table
+          size="small"
+          rowKey={(row, index) => `${row.router_alias}-${row.source}-${row.local_interface}-${row.mac_address}-${row.raw_line}-${index}`}
+          dataSource={rows}
+          columns={[
+            { title: t('router'), dataIndex: 'router_alias' },
+            { title: t('source'), dataIndex: 'source', render: (v) => <Tag color={clientSourceColor(v)}>{displayClientSource(v, t)}</Tag> },
+            { title: t('interface'), dataIndex: 'local_interface', render: (v) => v || '-' },
+            { title: t('remote_chassis'), dataIndex: 'remote_chassis', render: (v) => v || '-' },
+            { title: t('remote_port'), dataIndex: 'remote_port', render: (v) => v || '-' },
+            { title: 'MAC', dataIndex: 'mac_address', render: (v) => v || '-' },
+            { title: 'VLAN', dataIndex: 'vlan_id', render: (v) => v || '-' },
+            { title: t('raw'), dataIndex: 'raw_line', ellipsis: true },
+          ]}
+        />
+      </Card>
+      {!rows.length && <Alert type="info" showIcon message={t('no_router_topology_observations')} />}
     </Space>
   );
 }
@@ -1480,6 +1555,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [subnetFilter, setSubnetFilter] = useState<string[]>([]);
+  const [groupFilter, setGroupFilter] = useState<HostGroup | null>(null);
   const [archiveFilter, setArchiveFilter] = useState('active');
   const [keyword, setKeyword] = useState('');
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -1502,20 +1578,33 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
 
   const allTags = tagOptions(rows, t);
   const allSubnets = subnetOptions(rows);
-  const selectedRows = rows.filter((row) => selected.includes(row.name));
+  const displayRows = useMemo(() => groupSshHostRows(rows), [rows]);
+  const selectedRows = displayRows.filter((row) => selected.includes(row.name));
+  const groupHostIds = useMemo(() => new Set(groupFilter?.host_ids || []), [groupFilter]);
 
-  const filtered = rows.filter((row) => {
+  const filtered = displayRows.filter((row) => {
     const text = JSON.stringify(row).toLowerCase();
     const rowTags = (row.tags || []) as string[];
     const archived = rowTags.includes('archived');
     const rowSubnets = subnetKeys(row.host_name || primaryAlias(row));
     return (
+      (!groupFilter || (row.host_ids || [row.name]).some((id: string) => groupHostIds.has(id))) &&
       (archiveFilter === 'all' || (archiveFilter === 'archived' ? archived : !archived)) &&
       (!keyword || text.includes(keyword.toLowerCase())) &&
       (!tagFilter.length || tagFilter.every((tag) => rowTags.includes(tag))) &&
       (!subnetFilter.length || subnetFilter.some((subnet) => rowSubnets.includes(subnet)))
     );
   });
+
+  const applyGroupFilter = (group: HostGroup) => {
+    setSelected(group.host_ids);
+    setGroupFilter(group);
+  };
+
+  const clearGroupFilter = () => {
+    setGroupFilter(null);
+    setSelected([]);
+  };
 
   const startMerge = () => {
     if (selectedRows.length < 2) {
@@ -1538,7 +1627,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     setBusy(true);
     try {
       await axios.post('/api/ssh-hosts/merge', {
-        ids: selected,
+        ids: selectedRows.flatMap((row) => row.host_ids || [row.name]),
         merged: {
           alias: mergeValues.alias,
           host_name: emptyToNull(mergeValues.host_name),
@@ -1561,7 +1650,8 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const probe = async () => {
     setBusy(true);
     try {
-      const res = await axios.post('/api/ssh-hosts/probe', { ids: selected.length ? selected : undefined }, { params: authParams() });
+      const selectedIds = selectedRows.flatMap((row) => row.host_ids || [row.name]);
+      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedIds.length ? selectedIds : undefined }, { params: authParams() });
       pollProbe(res.data.job_id);
     } catch (err: any) {
       message.error(err?.response?.data?.error || 'Probe failed.');
@@ -1627,7 +1717,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     }
     setBusy(true);
     try {
-      await axios.post('/api/ssh-hosts/archive', { ids: selected, archived }, { params: authParams() });
+      await axios.post('/api/ssh-hosts/archive', { ids: selectedRows.flatMap((row) => row.host_ids || [row.name]), archived }, { params: authParams() });
       message.success(archived ? t('hosts_archived') : t('hosts_unarchived'));
       window.location.reload();
     } catch (err: any) {
@@ -1684,10 +1774,11 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
         <Card title={t('grouping_suggestions')} className="soft-card">
           <Space wrap>
             {groups.slice(0, 20).map((group) => (
-              <Button key={group.key} size="small" onClick={() => setSelected(group.host_ids)}>
+              <Button key={group.key} size="small" type={groupFilter?.key === group.key ? 'primary' : 'default'} onClick={() => applyGroupFilter(group)}>
                 {group.label} ({group.host_ids.length})
               </Button>
             ))}
+            {groupFilter && <Button size="small" onClick={clearGroupFilter}>{t('clear_group_filter')}</Button>}
           </Space>
         </Card>
       )}
@@ -1719,13 +1810,15 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           rowKey="name"
           rowSelection={{ selectedRowKeys: selected, onChange: setSelected }}
           dataSource={filtered}
+          pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `${total} ${t('hosts')}` }}
           columns={[
-            { title: t('alias'), render: (_: unknown, row: any) => primaryAlias(row) },
+            { title: t('hostname'), render: (_: unknown, row: any) => primaryAlias(row) },
             { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || primaryAlias(row) },
             { title: t('subnet'), render: (_: unknown, row: any) => subnetKeys(row.host_name || primaryAlias(row))[0] },
             { title: t('user'), render: (_: unknown, row: any) => row.users?.[0]?.user || '-' },
             { title: t('port'), dataIndex: 'port', render: (v) => v || 22 },
             { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
+            { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
             { title: t('notes'), dataIndex: 'notes', ellipsis: true },
           ]}
         />
@@ -1761,6 +1854,10 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
 
 function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
   const { t } = useTranslation();
+  const { authParams } = useAuth();
+  const [selected, setSelected] = useState<React.Key[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [probeJob, setProbeJob] = useState<any | null>(null);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [subnetFilter, setSubnetFilter] = useState<string[]>([]);
   const [archiveFilter, setArchiveFilter] = useState('active');
@@ -1779,6 +1876,43 @@ function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
       (!subnetFilter.length || subnetFilter.some((subnet) => rowSubnets.includes(subnet)))
     );
   });
+  const selectedHostIds = rows
+    .filter((row) => selected.includes(routerRowKey(row)))
+    .map(routerHostId)
+    .filter(Boolean);
+
+  const probe = async () => {
+    if (!selectedHostIds.length) {
+      message.warning(t('select_hosts_first'));
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedHostIds }, { params: authParams() });
+      pollProbe(res.data.job_id);
+    } catch (err: any) {
+      message.error(err?.response?.data?.error || 'Probe failed.');
+      setBusy(false);
+    }
+  };
+
+  const pollProbe = (jobId: string) => {
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await axios.get('/api/ssh-hosts/probe-status', { params: { ...authParams(), job_id: jobId } });
+        setProbeJob(res.data);
+        if (res.data.status === 'finished') {
+          window.clearInterval(timer);
+          setBusy(false);
+          message.success(`Probe complete: ${res.data.success} success, ${res.data.failed} failed.`);
+          window.location.reload();
+        }
+      } catch {
+        window.clearInterval(timer);
+        setBusy(false);
+      }
+    }, 700);
+  };
 
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
@@ -1797,13 +1931,27 @@ function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
           />
           <Select mode="multiple" placeholder={t('tags')} value={tagFilter} onChange={setTagFilter} options={allTags} style={{ minWidth: 240 }} />
           <Select mode="multiple" placeholder={t('subnets')} value={subnetFilter} onChange={setSubnetFilter} options={allSubnets} style={{ minWidth: 260 }} />
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={probe}>{t('probe_login')}</Button>
         </Space>
       </Card>
+      {probeJob && (
+        <Card className="soft-card">
+          <Progress
+            percent={probeJob.total ? Math.round((probeJob.completed / probeJob.total) * 100) : 0}
+            status={probeJob.status === 'finished' ? 'success' : 'active'}
+          />
+          <Text type="secondary">
+            Total {probeJob.total}, probed {probeJob.completed}, success {probeJob.success}, failed {probeJob.failed}
+          </Text>
+        </Card>
+      )}
       <Card className="soft-card table-card">
         <Table
           size="small"
-          rowKey="name"
+          rowKey={routerRowKey}
+          rowSelection={{ selectedRowKeys: selected, onChange: setSelected }}
           dataSource={filtered}
+          pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `${total} ${t('routers')}` }}
           columns={[
             { title: t('name'), dataIndex: 'name' },
             { title: t('host'), render: (_: unknown, row: any) => routerHost(row) },
@@ -1904,9 +2052,26 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
   const { t } = useTranslation();
   const { authParams } = useAuth();
   const [actions, setActions] = useState<Record<string, string>>({});
+  const [preview, setPreview] = useState('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [replaceBusy, setReplaceBusy] = useState(false);
+  const issueGroups = useMemo(() => {
+    const grouped = new Map<string, { code: string; severity: string; items: Array<{ issue: ValidationIssue; index: number }> }>();
+    issues.forEach((issue, index) => {
+      const existing = grouped.get(issue.code) || { code: issue.code, severity: issue.severity, items: [] };
+      existing.items.push({ issue, index });
+      if (issue.severity === 'error') {
+        existing.severity = 'error';
+      }
+      grouped.set(issue.code, existing);
+    });
+    return Array.from(grouped.values()).sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === 'error' ? -1 : 1;
+      return a.code.localeCompare(b.code);
+    });
+  }, [issues]);
 
-  const runIssueAction = async (issue: ValidationIssue, index: number) => {
-    const selected = actions[`${issue.code}-${index}`] || issueActionOptions(issue.code, t)[0]?.value;
+  const runSelectedIssueAction = async (selected?: string) => {
     if (selected === 'backup_config') {
       await axios.post('/api/config/backup-now', null, { params: authParams() });
       message.success(t('backup_created'));
@@ -1924,38 +2089,125 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
     }
   };
 
+  const runIssueAction = async (issue: ValidationIssue, index: number) => {
+    const selected = actions[`${issue.code}-${index}`] || issueActionOptions(issue.code, t)[0]?.value;
+    await runSelectedIssueAction(selected);
+  };
+
+  const runIssueGroupAction = async (code: string) => {
+    const selected = actions[`group:${code}`] || issueActionOptions(code, t)[0]?.value;
+    await runSelectedIssueAction(selected);
+  };
+
+  const loadPreview = async () => {
+    setPreviewLoading(true);
+    try {
+      const res = await axios.get('/api/config/preview', { params: authParams() });
+      setPreview(res.data.config || '');
+    } catch (err: any) {
+      message.error(err?.response?.data?.error || t('preview_failed'));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const applyPreview = () => {
+    Modal.confirm({
+      title: t('replace_ssh_config'),
+      content: t('replace_preview_config_desc'),
+      okText: t('replace'),
+      cancelText: t('cancel'),
+      onOk: async () => {
+        setReplaceBusy(true);
+        try {
+          await axios.post('/api/config/apply', null, { params: authParams() });
+          message.success(t('ssh_config_replaced'));
+        } catch (err: any) {
+          message.error(err?.response?.data?.error || t('replace_failed'));
+        } finally {
+          setReplaceBusy(false);
+        }
+      },
+    });
+  };
+
   return (
-    <>
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
       <Title level={2}>{t('validation')}</Title>
       {issues.length === 0 ? (
         <Alert type="success" showIcon message={t('inventory_valid')} />
       ) : (
         <div className="issue-list">
-          {issues.map((issue, index) => (
-            <Alert
-              key={`${issue.code}-${index}`}
-              type={issue.severity === 'error' ? 'error' : 'warning'}
-              showIcon
-              message={`${issue.code}: ${issue.message}`}
-              description={
-                <Space direction="vertical" style={{ width: '100%' }}>
-                  <Text>{issueSuggestion(issue.code, t)}</Text>
-                  <Space wrap>
-                    <Select
-                      value={actions[`${issue.code}-${index}`] || issueActionOptions(issue.code, t)[0]?.value}
-                      onChange={(value) => setActions((prev) => ({ ...prev, [`${issue.code}-${index}`]: value }))}
-                      options={issueActionOptions(issue.code, t)}
-                      style={{ minWidth: 260 }}
-                    />
-                    <Button size="small" onClick={() => runIssueAction(issue, index)}>{t('run_action')}</Button>
-                  </Space>
+          {issueGroups.map((group) => (
+            <Card
+              key={group.code}
+              className="soft-card"
+              title={(
+                <Space wrap>
+                  <Tag color={group.severity === 'error' ? 'red' : 'orange'}>
+                    {t('issue_group_count', { count: group.items.length })}
+                  </Tag>
+                  <Text strong>{group.code}</Text>
                 </Space>
-              }
-            />
+              )}
+            >
+              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                <Alert
+                  type={group.severity === 'error' ? 'error' : 'warning'}
+                  showIcon
+                  message={issueSuggestion(group.code, t)}
+                />
+                <Space wrap>
+                  <Select
+                    value={actions[`group:${group.code}`] || issueActionOptions(group.code, t)[0]?.value}
+                    onChange={(value) => setActions((prev) => ({ ...prev, [`group:${group.code}`]: value }))}
+                    options={issueActionOptions(group.code, t)}
+                    style={{ minWidth: 260 }}
+                  />
+                  <Button size="small" type="primary" onClick={() => runIssueGroupAction(group.code)}>
+                    {t('run_action_for_group')}
+                  </Button>
+                </Space>
+                <List
+                  size="small"
+                  dataSource={group.items}
+                  renderItem={({ issue, index }) => (
+                    <List.Item
+                      actions={[
+                        <Select
+                          key="action"
+                          size="small"
+                          value={actions[`${issue.code}-${index}`] || issueActionOptions(issue.code, t)[0]?.value}
+                          onChange={(value) => setActions((prev) => ({ ...prev, [`${issue.code}-${index}`]: value }))}
+                          options={issueActionOptions(issue.code, t)}
+                          style={{ minWidth: 220 }}
+                        />,
+                        <Button key="run" size="small" onClick={() => runIssueAction(issue, index)}>{t('run_action')}</Button>,
+                      ]}
+                    >
+                      <List.Item.Meta
+                        title={issue.message}
+                        description={<Text type="secondary">{issue.code}</Text>}
+                      />
+                    </List.Item>
+                  )}
+                />
+              </Space>
+            </Card>
           ))}
         </div>
       )}
-    </>
+      <Card className="soft-card" title={t('validation_config_preview')}>
+        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+          <Text type="secondary">{t('validation_config_preview_desc')}</Text>
+          <Space wrap>
+            <Button loading={previewLoading} onClick={loadPreview}>{t('preview_ssh_config')}</Button>
+            <Button type="primary" loading={replaceBusy} disabled={!preview.trim()} onClick={applyPreview}>{t('replace_with_preview')}</Button>
+          </Space>
+          <pre className="config-preview compact-preview">{preview || t('preview_ssh_config_empty')}</pre>
+        </Space>
+      </Card>
+    </Space>
   );
 }
 
@@ -2191,11 +2443,47 @@ function TagList({ tags }: { tags?: string[] }) {
   if (!tags?.length) return <Text type="secondary">-</Text>;
   return (
     <>
-      {tags.map((tag) => (
+      {tags.filter((tag) => !tag.startsWith('machine-id:') && !tag.startsWith('alias:')).map((tag) => (
         <Tag color={tagColor(tag)} key={tag}>{displayTag(tag, t)}</Tag>
       ))}
     </>
   );
+}
+
+function AliasTagList({ aliases }: { aliases?: string[] }) {
+  if (!aliases?.length) return <Text type="secondary">-</Text>;
+  return (
+    <Space wrap size={4}>
+      {aliases.map((alias) => <Tag key={alias}>{alias}</Tag>)}
+    </Space>
+  );
+}
+
+function groupSshHostRows(rows: Array<Record<string, any>>) {
+  const groups = new Map<string, any>();
+  for (const row of rows) {
+    const machineId = (row.tags || []).find((tag: string) => tag.startsWith('machine-id:'))?.slice('machine-id:'.length) || '';
+    const hostname = primaryAlias(row);
+    const key = machineId ? `machine:${machineId}` : `hostname:${hostname.toLowerCase()}`;
+    const aliases = Array.from(new Set([
+      ...(row.aliases || []),
+      ...(row.tags || []).filter((tag: string) => tag.startsWith('alias:')).map((tag: string) => tag.slice('alias:'.length)),
+    ].filter(Boolean)));
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        ...row,
+        aliases,
+        host_ids: [row.name],
+      });
+      continue;
+    }
+    existing.host_ids.push(row.name);
+    existing.aliases = Array.from(new Set([...(existing.aliases || []), ...aliases]));
+    existing.tags = Array.from(new Set([...(existing.tags || []), ...(row.tags || [])]));
+    existing.notes = [existing.notes, row.notes].filter(Boolean).join('\n');
+  }
+  return Array.from(groups.values());
 }
 
 function primaryAlias(row: any) {
@@ -2233,6 +2521,15 @@ function subnetOptions(rows: Array<Record<string, any>>) {
 
 function routerHost(row: any) {
   return row.hostname || row.host_name || primaryAlias(row);
+}
+
+function routerHostId(row: any) {
+  const tag = (row.tags || []).find((item: string) => item.startsWith('host-id:'));
+  return tag ? tag.slice('host-id:'.length) : null;
+}
+
+function routerRowKey(row: any) {
+  return routerHostId(row) || row.name || routerHost(row);
 }
 
 function tagColor(tag: string) {
@@ -2289,6 +2586,10 @@ function clientSourceColor(source?: string) {
   if (source === 'odhcpd-lease') return 'geekblue';
   if (source === 'neighbor') return 'blue';
   if (source === 'arp') return 'orange';
+  if (source === 'bridge-fdb') return 'cyan';
+  if (source === 'bridge-vlan') return 'gold';
+  if (source === 'lldp') return 'purple';
+  if (source === 'switch') return 'magenta';
   return 'default';
 }
 

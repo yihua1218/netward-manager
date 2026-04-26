@@ -3,7 +3,7 @@
 ## Requirements
 
 - Rust stable toolchain
-- Node.js 20 or newer
+- Node.js 24 or newer
 - SQLite
 - Optional PostgreSQL server for backup mirroring
 

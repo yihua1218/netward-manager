@@ -194,6 +194,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE ssh_host_entries ADD COLUMN last_failure_at TEXT",
         "ALTER TABLE ssh_host_entries ADD COLUMN os_release TEXT",
         "ALTER TABLE ssh_host_entries ADD COLUMN distro TEXT",
+        "ALTER TABLE ssh_host_entries ADD COLUMN probed_hostname TEXT",
+        "ALTER TABLE ssh_host_entries ADD COLUMN probed_machine_id TEXT",
         "ALTER TABLE ssh_host_entries ADD COLUMN archived_at TEXT",
     ] {
         let _ = sqlx::query(alter).execute(pool).await;
@@ -362,6 +364,25 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS router_topology_observations (
+            id TEXT PRIMARY KEY NOT NULL,
+            owner_email TEXT NOT NULL,
+            router_entry_id TEXT NOT NULL,
+            router_alias TEXT NOT NULL,
+            source TEXT NOT NULL,
+            local_interface TEXT,
+            remote_chassis TEXT,
+            remote_port TEXT,
+            mac_address TEXT,
+            vlan_id TEXT,
+            raw_line TEXT NOT NULL,
+            captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )
+    .execute(pool)
+    .await?;
+
     for migration in [
         "ALTER TABLE host_network_interfaces ADD COLUMN ip_family TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN network_cidr TEXT",
@@ -369,6 +390,9 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE host_network_interfaces ADD COLUMN gateway_mac TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN address_source TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN interface_kind TEXT",
+        "ALTER TABLE host_network_snapshots ADD COLUMN bridge_fdb_output TEXT",
+        "ALTER TABLE host_network_snapshots ADD COLUMN bridge_vlan_output TEXT",
+        "ALTER TABLE host_network_snapshots ADD COLUMN lldp_output TEXT",
     ] {
         let _ = sqlx::query(migration).execute(pool).await;
     }

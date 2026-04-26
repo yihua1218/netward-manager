@@ -347,6 +347,59 @@ pre {
   background: linear-gradient(90deg, #0071e3, #20a67a);
 }
 
+.topology-controls {
+  position: sticky;
+  top: 78px;
+  z-index: 2;
+}
+
+.topology-filter-row {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.topology-filter-group {
+  display: grid;
+  gap: 8px;
+}
+
+.topology-card {
+  overflow: hidden;
+}
+
+.topology-canvas {
+  width: 100%;
+  height: min(72vh, 760px);
+  min-height: 520px;
+  background:
+    linear-gradient(rgba(0, 113, 227, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 113, 227, 0.05) 1px, transparent 1px),
+    #fbfbfd;
+  background-size: 24px 24px;
+}
+
+.topology-detail-panel {
+  position: sticky;
+  top: 160px;
+}
+
+.metadata-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.metadata-row {
+  display: grid;
+  gap: 3px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #f0f0f0;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 760px) {
   .topbar {
     height: auto;
@@ -375,5 +428,14 @@ pre {
     width: 2px;
     height: 22px;
     justify-self: center;
+  }
+
+  .topology-controls,
+  .topology-detail-panel {
+    position: static;
+  }
+
+  .topology-canvas {
+    height: 520px;
   }
 }

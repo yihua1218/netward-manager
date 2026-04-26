@@ -6,6 +6,7 @@ mod inventory;
 mod models;
 mod ssh_config;
 mod ssh_import;
+mod topology;
 mod web;
 
 use anyhow::{bail, Context, Result};
