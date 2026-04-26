@@ -193,6 +193,14 @@ pub struct SshOptions {
     pub strict_host_key_checking: Option<String>,
     #[serde(default)]
     pub user_known_hosts_file: Option<String>,
+    #[serde(default)]
+    pub raw_options: Vec<SshRawOption>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SshRawOption {
+    pub key: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

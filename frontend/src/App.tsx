@@ -1161,6 +1161,68 @@ function IssueList({ issues }: { issues: any[] }) {
   );
 }
 
+function usePersistentSshProbeJob(
+  userEmail: string | undefined,
+  authParams: () => Record<string, string>,
+) {
+  const [busy, setBusy] = useState(false);
+  const [probeJob, setProbeJob] = useState<any | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const storageKey = `netward:ssh-probe-job:${userEmail || 'anonymous'}`;
+
+  const stopPolling = (clearStored: boolean) => {
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    setBusy(false);
+    if (clearStored) {
+      localStorage.removeItem(storageKey);
+    }
+  };
+
+  const pollProbe = (jobId: string, announceFinished = true) => {
+    localStorage.setItem(storageKey, jobId);
+    setBusy(true);
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+    }
+
+    const check = async () => {
+      try {
+        const res = await axios.get('/api/ssh-hosts/probe-status', { params: { ...authParams(), job_id: jobId } });
+        setProbeJob(res.data);
+        if (res.data.status === 'finished') {
+          stopPolling(true);
+          if (announceFinished) {
+            message.success(`Probe complete: ${res.data.success} success, ${res.data.failed} failed.`);
+            window.location.reload();
+          }
+        }
+      } catch {
+        stopPolling(true);
+      }
+    };
+
+    check();
+    timerRef.current = window.setInterval(check, 700);
+  };
+
+  useEffect(() => {
+    const storedJobId = localStorage.getItem(storageKey);
+    if (storedJobId) {
+      pollProbe(storedJobId);
+    }
+    return () => {
+      if (timerRef.current) {
+        window.clearInterval(timerRef.current);
+      }
+    };
+  }, [storageKey]);
+
+  return { busy, setBusy, probeJob, pollProbe };
+}
+
 function NetworksView({ report }: { report: NetworkReport }) {
   const { t } = useTranslation();
   const [familyFilter, setFamilyFilter] = useState('all');
@@ -1559,11 +1621,12 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const [archiveFilter, setArchiveFilter] = useState('active');
   const [keyword, setKeyword] = useState('');
   const [mergeOpen, setMergeOpen] = useState(false);
+  const [suggestionOpen, setSuggestionOpen] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState<HostGroup | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [mergeValues, setMergeValues] = useState<Record<string, any>>({});
   const [newHost, setNewHost] = useState<Record<string, any>>({ ssh_port: 22, source_label: 'manual' });
-  const [busy, setBusy] = useState(false);
-  const [probeJob, setProbeJob] = useState<any | null>(null);
+  const { busy, setBusy, probeJob, pollProbe } = usePersistentSshProbeJob(user?.email, authParams);
   const [importJob, setImportJob] = useState<any | null>(null);
 
   const loadGroups = async () => {
@@ -1579,7 +1642,12 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const allTags = tagOptions(rows, t);
   const allSubnets = subnetOptions(rows);
   const displayRows = useMemo(() => groupSshHostRows(rows), [rows]);
-  const selectedRows = displayRows.filter((row) => selected.includes(row.name));
+  const selectedKeySet = useMemo(() => new Set(selected.map(String)), [selected]);
+  const selectedRows = displayRows.filter((row) => (
+    selectedKeySet.has(String(row.name)) ||
+    (row.host_ids || [row.name]).some((id: string) => selectedKeySet.has(String(id)))
+  ));
+  const selectedHostIds = selectedRows.flatMap((row) => row.host_ids || [row.name]);
   const groupHostIds = useMemo(() => new Set(groupFilter?.host_ids || []), [groupFilter]);
 
   const filtered = displayRows.filter((row) => {
@@ -1606,8 +1674,43 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     setSelected([]);
   };
 
+  const suggestionRows = activeSuggestion
+    ? displayRows.filter((row) => (row.host_ids || [row.name]).some((id: string) => activeSuggestion.host_ids.includes(id)))
+    : [];
+  const suggestionHostIds = suggestionRows.flatMap((row) => row.host_ids || [row.name]);
+  const suggestionProfiles = suggestionRows.flatMap((row) => row.profiles || []);
+
+  const reviewSuggestion = (group: HostGroup) => {
+    setActiveSuggestion(group);
+    setSelected(group.host_ids);
+    setGroupFilter(group);
+    setSuggestionOpen(true);
+  };
+
+  const approveSuggestionMerge = async () => {
+    if (!activeSuggestion || suggestionHostIds.length < 2) return;
+    const first = suggestionRows[0];
+    setBusy(true);
+    try {
+      await axios.post('/api/ssh-hosts/merge', {
+        ids: suggestionHostIds,
+        merged: {
+          alias: primaryAlias(first),
+          host_name: emptyToNull(first?.host_name),
+        },
+      }, { params: authParams() });
+      message.success(t('hosts_merged'));
+      setSuggestionOpen(false);
+      window.location.reload();
+    } catch (err: any) {
+      message.error(err?.response?.data?.error || t('merge_failed'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const startMerge = () => {
-    if (selectedRows.length < 2) {
+    if (selectedHostIds.length < 2) {
       message.warning('Select at least two hosts to merge.');
       return;
     }
@@ -1627,7 +1730,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     setBusy(true);
     try {
       await axios.post('/api/ssh-hosts/merge', {
-        ids: selectedRows.flatMap((row) => row.host_ids || [row.name]),
+        ids: selectedHostIds,
         merged: {
           alias: mergeValues.alias,
           host_name: emptyToNull(mergeValues.host_name),
@@ -1637,11 +1740,11 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           proxy_jump: emptyToNull(mergeValues.proxy_jump),
         },
       }, { params: authParams() });
-      message.success('Hosts merged.');
+      message.success(t('hosts_merged'));
       setMergeOpen(false);
       window.location.reload();
     } catch (err: any) {
-      message.error(err?.response?.data?.error || 'Merge failed.');
+      message.error(err?.response?.data?.error || t('merge_failed'));
     } finally {
       setBusy(false);
     }
@@ -1650,31 +1753,12 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const probe = async () => {
     setBusy(true);
     try {
-      const selectedIds = selectedRows.flatMap((row) => row.host_ids || [row.name]);
-      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedIds.length ? selectedIds : undefined }, { params: authParams() });
+      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedHostIds.length ? selectedHostIds : undefined }, { params: authParams() });
       pollProbe(res.data.job_id);
     } catch (err: any) {
       message.error(err?.response?.data?.error || 'Probe failed.');
       setBusy(false);
     }
-  };
-
-  const pollProbe = (jobId: string) => {
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await axios.get('/api/ssh-hosts/probe-status', { params: { ...authParams(), job_id: jobId } });
-        setProbeJob(res.data);
-        if (res.data.status === 'finished') {
-          window.clearInterval(timer);
-          setBusy(false);
-          message.success(`Probe complete: ${res.data.success} success, ${res.data.failed} failed.`);
-          window.location.reload();
-        }
-      } catch {
-        window.clearInterval(timer);
-        setBusy(false);
-      }
-    }, 700);
   };
 
   const createHost = async () => {
@@ -1702,7 +1786,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const importReachable = async () => {
     setBusy(true);
     try {
-      const res = await axios.post('/api/ssh-hosts/import-reachable', { ids: selected.length ? selected : undefined }, { params: authParams() });
+      const res = await axios.post('/api/ssh-hosts/import-reachable', { ids: selectedHostIds.length ? selectedHostIds : undefined }, { params: authParams() });
       pollImport(res.data.job_id);
     } catch (err: any) {
       message.error(err?.response?.data?.error || 'Nested import failed.');
@@ -1711,13 +1795,13 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   };
 
   const archiveSelected = async (archived: boolean) => {
-    if (!selected.length) {
+    if (!selectedHostIds.length) {
       message.warning(t('select_hosts_first'));
       return;
     }
     setBusy(true);
     try {
-      await axios.post('/api/ssh-hosts/archive', { ids: selectedRows.flatMap((row) => row.host_ids || [row.name]), archived }, { params: authParams() });
+      await axios.post('/api/ssh-hosts/archive', { ids: selectedHostIds, archived }, { params: authParams() });
       message.success(archived ? t('hosts_archived') : t('hosts_unarchived'));
       window.location.reload();
     } catch (err: any) {
@@ -1763,9 +1847,9 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           <Select mode="multiple" placeholder={t('tags')} value={tagFilter} onChange={setTagFilter} options={allTags} style={{ minWidth: 240 }} />
           <Select mode="multiple" placeholder={t('subnets')} value={subnetFilter} onChange={setSubnetFilter} options={allSubnets} style={{ minWidth: 260 }} />
           <Button onClick={() => setCreateOpen(true)}>{t('add_host')}</Button>
-          <Button onClick={startMerge} disabled={selected.length < 2}>{t('merge')}</Button>
-          <Button loading={busy} disabled={!selected.length} onClick={() => archiveSelected(true)}>{t('archive')}</Button>
-          <Button loading={busy} disabled={!selected.length} onClick={() => archiveSelected(false)}>{t('unarchive')}</Button>
+          <Button onClick={startMerge} disabled={selectedHostIds.length < 2}>{t('merge')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(true)}>{t('archive')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(false)}>{t('unarchive')}</Button>
           <Button loading={busy} onClick={probe}>{t('probe_login')}</Button>
           <Button loading={busy} onClick={importReachable}>{t('import_from_reachable')}</Button>
         </Space>
@@ -1774,7 +1858,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
         <Card title={t('grouping_suggestions')} className="soft-card">
           <Space wrap>
             {groups.slice(0, 20).map((group) => (
-              <Button key={group.key} size="small" type={groupFilter?.key === group.key ? 'primary' : 'default'} onClick={() => applyGroupFilter(group)}>
+              <Button key={group.key} size="small" type={groupFilter?.key === group.key ? 'primary' : 'default'} onClick={() => reviewSuggestion(group)}>
                 {group.label} ({group.host_ids.length})
               </Button>
             ))}
@@ -1815,12 +1899,33 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
             { title: t('hostname'), render: (_: unknown, row: any) => primaryAlias(row) },
             { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || primaryAlias(row) },
             { title: t('subnet'), render: (_: unknown, row: any) => subnetKeys(row.host_name || primaryAlias(row))[0] },
-            { title: t('user'), render: (_: unknown, row: any) => row.users?.[0]?.user || '-' },
-            { title: t('port'), dataIndex: 'port', render: (v) => v || 22 },
+            { title: t('user'), render: (_: unknown, row: any) => <AliasTagList aliases={row.profile_users} /> },
+            { title: t('port'), render: (_: unknown, row: any) => <AliasTagList aliases={row.profile_ports} /> },
+            { title: t('configs_count'), render: (_: unknown, row: any) => row.profiles?.length || 1 },
             { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
             { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
             { title: t('notes'), dataIndex: 'notes', ellipsis: true },
           ]}
+          expandable={{
+            expandedRowRender: (row) => (
+              <Table
+                size="small"
+                pagination={false}
+                rowKey="id"
+                dataSource={row.profiles || []}
+                columns={[
+                  { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
+                  { title: t('host'), dataIndex: 'host_name', render: (v) => v || '-' },
+                  { title: t('user'), dataIndex: 'user', render: (v) => v || '-' },
+                  { title: t('port'), dataIndex: 'port', render: (v) => v || 22 },
+                  { title: t('private_path'), dataIndex: 'identity', ellipsis: true, render: (v) => v || '-' },
+                  { title: 'ProxyJump', dataIndex: 'proxy_jump', ellipsis: true, render: (v) => v || '-' },
+                  { title: t('source'), dataIndex: 'source', render: (v) => v || '-' },
+                ]}
+              />
+            ),
+            rowExpandable: (row) => (row.profiles?.length || 0) > 1,
+          }}
         />
       </Card>
       <Modal title="Merge SSH Hosts" open={mergeOpen} onCancel={() => setMergeOpen(false)} onOk={merge} confirmLoading={busy}>
@@ -1834,6 +1939,45 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
             />
           ))}
           <Text type="secondary">Conflicting values can be replaced here before the selected rows are merged.</Text>
+        </Space>
+      </Modal>
+      <Modal
+        title={t('merge_suggestion_review')}
+        open={suggestionOpen}
+        onCancel={() => setSuggestionOpen(false)}
+        onOk={approveSuggestionMerge}
+        okText={t('approve_merge')}
+        cancelText={t('cancel')}
+        confirmLoading={busy}
+        okButtonProps={{ disabled: suggestionHostIds.length < 2 }}
+        width={860}
+      >
+        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message={activeSuggestion?.label || t('grouping_suggestions')}
+            description={t('merge_suggestion_review_desc')}
+          />
+          <Space wrap>
+            <Tag color="blue">{t('configs_count')}: {suggestionHostIds.length}</Tag>
+            <Tag color="green">{t('hosts')}: {suggestionRows.length}</Tag>
+          </Space>
+          <Table
+            size="small"
+            pagination={false}
+            rowKey="id"
+            dataSource={suggestionProfiles}
+            columns={[
+              { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
+              { title: t('host'), dataIndex: 'host_name', render: (v) => v || '-' },
+              { title: t('user'), dataIndex: 'user', render: (v) => v || '-' },
+              { title: t('port'), dataIndex: 'port', render: (v) => v || 22 },
+              { title: t('private_path'), dataIndex: 'identity', ellipsis: true, render: (v) => v || '-' },
+              { title: 'ProxyJump', dataIndex: 'proxy_jump', ellipsis: true, render: (v) => v || '-' },
+              { title: t('source'), dataIndex: 'source', render: (v) => v || '-' },
+            ]}
+          />
         </Space>
       </Modal>
       <Modal title="Add SSH Host" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={createHost} confirmLoading={busy}>
@@ -1854,10 +1998,9 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
 
 function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
   const { t } = useTranslation();
-  const { authParams } = useAuth();
+  const { user, authParams } = useAuth();
   const [selected, setSelected] = useState<React.Key[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [probeJob, setProbeJob] = useState<any | null>(null);
+  const { busy, setBusy, probeJob, pollProbe } = usePersistentSshProbeJob(user?.email, authParams);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [subnetFilter, setSubnetFilter] = useState<string[]>([]);
   const [archiveFilter, setArchiveFilter] = useState('active');
@@ -1894,24 +2037,6 @@ function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
       message.error(err?.response?.data?.error || 'Probe failed.');
       setBusy(false);
     }
-  };
-
-  const pollProbe = (jobId: string) => {
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await axios.get('/api/ssh-hosts/probe-status', { params: { ...authParams(), job_id: jobId } });
-        setProbeJob(res.data);
-        if (res.data.status === 'finished') {
-          window.clearInterval(timer);
-          setBusy(false);
-          message.success(`Probe complete: ${res.data.success} success, ${res.data.failed} failed.`);
-          window.location.reload();
-        }
-      } catch {
-        window.clearInterval(timer);
-        setBusy(false);
-      }
-    }, 700);
   };
 
   return (
@@ -2443,7 +2568,7 @@ function TagList({ tags }: { tags?: string[] }) {
   if (!tags?.length) return <Text type="secondary">-</Text>;
   return (
     <>
-      {tags.filter((tag) => !tag.startsWith('machine-id:') && !tag.startsWith('alias:')).map((tag) => (
+      {tags.filter((tag) => !tag.startsWith('machine-id:') && !tag.startsWith('alias:') && !tag.startsWith('hostname:')).map((tag) => (
         <Tag color={tagColor(tag)} key={tag}>{displayTag(tag, t)}</Tag>
       ))}
     </>
@@ -2461,33 +2586,84 @@ function AliasTagList({ aliases }: { aliases?: string[] }) {
 
 function groupSshHostRows(rows: Array<Record<string, any>>) {
   const groups = new Map<string, any>();
+  const usersByHostname = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const hostname = probedHostnameForRow(row);
+    const user = row.users?.[0]?.user;
+    if (hostname && user) {
+      const users = usersByHostname.get(hostname) || new Set<string>();
+      users.add(user);
+      usersByHostname.set(hostname, users);
+    }
+  }
+
   for (const row of rows) {
     const machineId = (row.tags || []).find((tag: string) => tag.startsWith('machine-id:'))?.slice('machine-id:'.length) || '';
-    const hostname = primaryAlias(row);
-    const key = machineId ? `machine:${machineId}` : `hostname:${hostname.toLowerCase()}`;
+    const probedHostname = probedHostnameForRow(row);
+    const hostname = probedHostname || primaryAlias(row);
+    const key = machineId ? `machine:${machineId}` : probedHostname ? `hostname:${probedHostname.toLowerCase()}` : `entry:${row.name}`;
     const aliases = Array.from(new Set([
       ...(row.aliases || []),
       ...(row.tags || []).filter((tag: string) => tag.startsWith('alias:')).map((tag: string) => tag.slice('alias:'.length)),
     ].filter(Boolean)));
+    const profileAliases = aliasesForProfile(row, aliases, usersByHostname);
+    const profile = sshProfileForRow(row, profileAliases);
+    const displayAliases = profileAliases.includes(hostname) ? profileAliases : [hostname, ...profileAliases];
     const existing = groups.get(key);
     if (!existing) {
       groups.set(key, {
         ...row,
-        aliases,
+        aliases: displayAliases,
+        host_name: row.host_name,
+        profile_users: uniqueValues([profile.user].filter(Boolean)),
+        profile_ports: uniqueValues([String(profile.port || 22)]),
+        profiles: [profile],
         host_ids: [row.name],
       });
       continue;
     }
     existing.host_ids.push(row.name);
-    existing.aliases = Array.from(new Set([...(existing.aliases || []), ...aliases]));
+    existing.aliases = Array.from(new Set([...(existing.aliases || []), ...displayAliases]));
     existing.tags = Array.from(new Set([...(existing.tags || []), ...(row.tags || [])]));
+    existing.profile_users = uniqueValues([...(existing.profile_users || []), profile.user].filter(Boolean));
+    existing.profile_ports = uniqueValues([...(existing.profile_ports || []), String(profile.port || 22)]);
+    existing.profiles = [...(existing.profiles || []), profile];
     existing.notes = [existing.notes, row.notes].filter(Boolean).join('\n');
   }
   return Array.from(groups.values());
 }
 
 function primaryAlias(row: any) {
+  const probedHostname = probedHostnameForRow(row);
+  if (probedHostname) return probedHostname;
   return row.aliases?.[0] || row.name || '-';
+}
+
+function probedHostnameForRow(row: any) {
+  return (row.tags || []).find((tag: string) => tag.startsWith('hostname:'))?.slice('hostname:'.length);
+}
+
+function aliasesForProfile(row: any, aliases: string[], usersByHostname: Map<string, Set<string>>) {
+  const hostname = probedHostnameForRow(row);
+  const user = row.users?.[0]?.user;
+  const profileAliases = [...aliases];
+  if (hostname && user && (usersByHostname.get(hostname)?.size || 0) > 1) {
+    profileAliases.unshift(`${user}@${hostname}`);
+  }
+  return uniqueValues(profileAliases);
+}
+
+function sshProfileForRow(row: any, aliases: string[]) {
+  return {
+    id: row.name,
+    aliases,
+    host_name: row.host_name,
+    user: row.users?.[0]?.user,
+    port: row.port || 22,
+    identity: row.identity,
+    proxy_jump: row.proxy_jump,
+    source: (row.tags || []).find((tag: string) => tag.startsWith('source:'))?.slice('source:'.length) || row.network,
+  };
 }
 
 function emptyToNull(value: unknown) {

@@ -1,8 +1,7 @@
 use crate::config::Config;
 use anyhow::{anyhow, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -20,7 +19,13 @@ pub struct ImportReport {
 #[derive(Debug)]
 pub struct ParsedHost {
     pub aliases: Vec<String>,
-    pub options: HashMap<String, String>,
+    pub options: Vec<ParsedOption>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ParsedOption {
+    pub key: String,
+    pub value: String,
 }
 
 #[derive(Debug)]
@@ -117,11 +122,11 @@ pub async fn import_initial_host(
                     .bind(&source_user)
                     .bind(i64::from(config.initial_ssh_port))
                     .bind(alias)
-                    .bind(host.options.get("hostname"))
-                    .bind(host.options.get("user"))
-                    .bind(host.options.get("port").and_then(|v| v.parse::<i64>().ok()))
-                    .bind(host.options.get("identityfile"))
-                    .bind(host.options.get("proxyjump"))
+                    .bind(parsed_option(&host.options, "hostname"))
+                    .bind(parsed_option(&host.options, "user"))
+                    .bind(parsed_option(&host.options, "port").and_then(|v| v.parse::<i64>().ok()))
+                    .bind(parsed_option(&host.options, "identityfile"))
+                    .bind(parsed_option(&host.options, "proxyjump"))
                     .bind(serde_json::to_string(&host.options)?)
                     .execute(pool)
                     .await?;
@@ -186,17 +191,26 @@ pub fn parse_ssh_config(content: &str) -> Vec<ParsedHost> {
             }
             current = Some(ParsedHost {
                 aliases: value.split_whitespace().map(|v| v.to_string()).collect(),
-                options: HashMap::new(),
+                options: Vec::new(),
             });
         } else if let Some(host) = current.as_mut() {
-            host.options
-                .insert(key.to_ascii_lowercase(), value.to_string());
+            host.options.push(ParsedOption {
+                key: key.to_string(),
+                value: value.to_string(),
+            });
         }
     }
     if let Some(host) = current {
         hosts.push(host);
     }
     hosts
+}
+
+pub fn parsed_option<'a>(options: &'a [ParsedOption], key: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .find(|option| option.key.eq_ignore_ascii_case(key))
+        .map(|option| option.value.as_str())
 }
 
 fn split_option(line: &str) -> Option<(&str, &str)> {

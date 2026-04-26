@@ -89,11 +89,6 @@ struct MergeHostsRequest {
 #[derive(Deserialize)]
 struct MergeHostValues {
     alias: String,
-    host_name: Option<String>,
-    ssh_user: Option<String>,
-    ssh_port: Option<u16>,
-    identity_file: Option<String>,
-    proxy_jump: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1391,6 +1386,7 @@ async fn ssh_host_groups(
     };
     match load_host_rows(&state.pool, &user.email, None).await {
         Ok(rows) => {
+            let mut probed_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut exact_host: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut openwrt_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut subnet: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1401,6 +1397,25 @@ async fn ssh_host_groups(
                 let host_name = row
                     .get::<Option<String>, _>("host_name")
                     .unwrap_or_default();
+                if let Some(machine_id) = row
+                    .try_get::<Option<String>, _>("probed_machine_id")
+                    .ok()
+                    .flatten()
+                {
+                    probed_identity
+                        .entry(format!("machine-id:{machine_id}"))
+                        .or_default()
+                        .push(id.clone());
+                } else if let Some(hostname) = row
+                    .try_get::<Option<String>, _>("probed_hostname")
+                    .ok()
+                    .flatten()
+                {
+                    probed_identity
+                        .entry(format!("hostname:{hostname}"))
+                        .or_default()
+                        .push(id.clone());
+                }
                 let endpoint_key = ssh_host_identity_key(&host_name, &alias);
                 if endpoint_key != "unknown" {
                     exact_host
@@ -1433,14 +1448,22 @@ async fn ssh_host_groups(
                 similar.entry(sig).or_default().push(id);
             }
             let groups =
-                openwrt_identity
+                probed_identity
+                    .into_iter()
+                    .filter(|(_, ids)| ids.len() > 1)
+                    .map(|(key, ids)| HostGroup {
+                        label: format!("Same probed host {key}"),
+                        key: format!("probed:{key}"),
+                        host_ids: ids,
+                    })
+                    .chain(openwrt_identity
                     .into_iter()
                     .filter(|(_, ids)| ids.len() > 1)
                     .map(|(key, ids)| HostGroup {
                         label: format!("OpenWrt duplicate {key}"),
                         key: format!("openwrt:{key}"),
                         host_ids: ids,
-                    })
+                    }))
                     .chain(exact_host.into_iter().filter(|(_, ids)| ids.len() > 1).map(
                         |(key, ids)| HostGroup {
                             label: format!("Same host {key}"),
@@ -1486,38 +1509,41 @@ async fn merge_ssh_hosts(
             anyhow!("at least one host id is required"),
         );
     }
-    let target_id = &payload.ids[0];
-    let mut tags = tags_for_host_ids(&state.pool, &user.email, &payload.ids)
-        .await
-        .unwrap_or_default();
+    let rows = match load_host_rows(&state.pool, &user.email, Some(&payload.ids)).await {
+        Ok(rows) => rows,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let mut tags = BTreeSet::new();
+    for row in &rows {
+        tags.extend(row_tags(row));
+        tags.insert(format!("alias:{}", row.get::<String, _>("alias")));
+        if let Some(probed_hostname) = row.get::<Option<String>, _>("probed_hostname") {
+            tags.insert(format!("alias:{probed_hostname}"));
+            tags.insert(format!("hostname:{probed_hostname}"));
+        }
+        if let Some(machine_id) = row.get::<Option<String>, _>("probed_machine_id") {
+            tags.insert(format!("machine-id:{machine_id}"));
+        }
+    }
+    if is_safe_ssh_alias(&payload.merged.alias) {
+        tags.insert(format!("alias:{}", payload.merged.alias.trim()));
+    }
     tags.insert("merged".to_string());
     let tags_json = serde_json::to_string(&tags.into_iter().collect::<Vec<_>>())
         .unwrap_or_else(|_| "[]".to_string());
-    if let Err(err) = sqlx::query(
-        "UPDATE ssh_host_entries SET alias = ?, host_name = ?, ssh_user = ?, ssh_port = ?, identity_file = ?, proxy_jump = ?, tags_json = ?, imported_at = CURRENT_TIMESTAMP
-         WHERE owner_email = ? AND id = ?",
-    )
-    .bind(&payload.merged.alias)
-    .bind(&payload.merged.host_name)
-    .bind(&payload.merged.ssh_user)
-    .bind(payload.merged.ssh_port.map(i64::from))
-    .bind(&payload.merged.identity_file)
-    .bind(&payload.merged.proxy_jump)
-    .bind(tags_json)
-    .bind(&user.email)
-    .bind(target_id)
-    .execute(&state.pool)
-    .await
-    {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
-    }
-    for id in payload.ids.iter().skip(1) {
-        if let Err(err) =
-            sqlx::query("DELETE FROM ssh_host_entries WHERE owner_email = ? AND id = ?")
-                .bind(&user.email)
-                .bind(id)
-                .execute(&state.pool)
-                .await
+    let merged_hostname = is_safe_ssh_alias(&payload.merged.alias).then(|| payload.merged.alias.trim().to_string());
+    for id in payload.ids {
+        if let Err(err) = sqlx::query(
+            "UPDATE ssh_host_entries
+             SET tags_json = ?, probed_hostname = COALESCE(?, probed_hostname), imported_at = CURRENT_TIMESTAMP
+             WHERE owner_email = ? AND id = ?",
+        )
+        .bind(&tags_json)
+        .bind(&merged_hostname)
+        .bind(&user.email)
+        .bind(id)
+        .execute(&state.pool)
+        .await
         {
             return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
         }
@@ -1863,11 +1889,11 @@ async fn run_import_reachable_job(
                 .bind(&source_user)
                 .bind(source_port)
                 .bind(&alias)
-                .bind(host.options.get("hostname"))
-                .bind(host.options.get("user"))
-                .bind(host.options.get("port").and_then(|v| v.parse::<i64>().ok()))
-                .bind(host.options.get("identityfile"))
-                .bind(host.options.get("proxyjump"))
+                .bind(ssh_import::parsed_option(&host.options, "hostname"))
+                .bind(ssh_import::parsed_option(&host.options, "user"))
+                .bind(ssh_import::parsed_option(&host.options, "port").and_then(|v| v.parse::<i64>().ok()))
+                .bind(ssh_import::parsed_option(&host.options, "identityfile"))
+                .bind(ssh_import::parsed_option(&host.options, "proxyjump"))
                 .bind(serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".to_string()))
                 .bind("[\"imported\",\"nested-import\"]")
                 .execute(&pool)
@@ -2185,9 +2211,17 @@ async fn load_user_inventory(
         let source_label = row.get::<String, _>("source_label");
         let probed_hostname = row.get::<Option<String>, _>("probed_hostname");
         let probed_machine_id = row.get::<Option<String>, _>("probed_machine_id");
+        let options = ssh_options_from_json(
+            &row.get::<String, _>("options_json"),
+            &identity_file,
+            &row.get::<Option<String>, _>("proxy_jump"),
+        );
         let mut tags = row_tags(&row).into_iter().collect::<Vec<_>>();
         if let Some(machine_id) = probed_machine_id.as_deref() {
             tags.push(format!("machine-id:{machine_id}"));
+        }
+        if let Some(hostname) = probed_hostname.as_deref() {
+            tags.push(format!("hostname:{hostname}"));
         }
         tags.extend([
             "imported".to_string(),
@@ -2242,7 +2276,7 @@ async fn load_user_inventory(
                 suggested_action
             )),
             trust_status: "imported".to_string(),
-            options: crate::inventory::SshOptions::default(),
+            options,
         });
     }
 
@@ -2804,7 +2838,7 @@ fn analyze_ssh_config_text(content: &str) -> (usize, Vec<ConfigIssue>) {
                 message: format!("Host block '{}' uses wildcard aliases", label),
             });
         }
-        if !host.options.contains_key("hostname") {
+        if ssh_import::parsed_option(&host.options, "hostname").is_none() {
             issues.push(ConfigIssue {
                 severity: "warning".to_string(),
                 code: "missing_hostname".to_string(),
@@ -2812,9 +2846,7 @@ fn analyze_ssh_config_text(content: &str) -> (usize, Vec<ConfigIssue>) {
             });
         }
         if matches!(
-            host.options
-                .get("stricthostkeychecking")
-                .map(String::as_str),
+            ssh_import::parsed_option(&host.options, "stricthostkeychecking"),
             Some("no" | "false" | "off")
         ) {
             issues.push(ConfigIssue {
@@ -2873,7 +2905,7 @@ async fn load_host_rows(
     owner_email: &str,
     ids: Option<&[String]>,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>> {
-    let base = "SELECT id, source_id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, probed_hostname, archived_at FROM ssh_host_entries WHERE owner_email = ?";
+    let base = "SELECT id, source_id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, probed_hostname, probed_machine_id, archived_at FROM ssh_host_entries WHERE owner_email = ?";
     if let Some(ids) = ids {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -2898,19 +2930,6 @@ async fn load_host_rows(
     }
 }
 
-async fn tags_for_host_ids(
-    pool: &SqlitePool,
-    owner_email: &str,
-    ids: &[String],
-) -> Result<BTreeSet<String>> {
-    let rows = load_host_rows(pool, owner_email, Some(ids)).await?;
-    let mut tags = BTreeSet::new();
-    for row in rows {
-        tags.extend(row_tags(&row));
-    }
-    Ok(tags)
-}
-
 fn row_tags(row: &sqlx::sqlite::SqliteRow) -> BTreeSet<String> {
     let raw = row
         .try_get::<String, _>("tags_json")
@@ -2919,6 +2938,86 @@ fn row_tags(row: &sqlx::sqlite::SqliteRow) -> BTreeSet<String> {
         .unwrap_or_default()
         .into_iter()
         .collect()
+}
+
+fn ssh_options_from_json(
+    raw: &str,
+    identity_file: &Option<String>,
+    proxy_jump: &Option<String>,
+) -> crate::inventory::SshOptions {
+    let mut options = crate::inventory::SshOptions::default();
+    let raw_options = parse_raw_ssh_options(raw);
+    for option in &raw_options {
+        match option.key.to_ascii_lowercase().as_str() {
+            "identitiesonly" => options.identities_only = parse_ssh_bool(&option.value),
+            "forwardagent" => options.forward_agent = parse_ssh_bool(&option.value),
+            "localforward" => options.local_forward.push(option.value.clone()),
+            "remoteforward" => options.remote_forward.push(option.value.clone()),
+            "serveraliveinterval" => {
+                options.server_alive_interval = option.value.parse::<u16>().ok()
+            }
+            "stricthostkeychecking" => options.strict_host_key_checking = Some(option.value.clone()),
+            "userknownhostsfile" => options.user_known_hosts_file = Some(option.value.clone()),
+            _ => {}
+        }
+    }
+    options.raw_options = raw_options
+        .into_iter()
+        .filter(|option| {
+            let key = option.key.to_ascii_lowercase();
+            !matches!(
+                key.as_str(),
+                "hostname"
+                    | "user"
+                    | "port"
+                    | "identitiesonly"
+                    | "forwardagent"
+                    | "localforward"
+                    | "remoteforward"
+                    | "serveraliveinterval"
+                    | "stricthostkeychecking"
+                    | "userknownhostsfile"
+            )
+                && !(key == "identityfile" && identity_file.is_some())
+                && !(key == "proxyjump" && proxy_jump.is_some())
+        })
+        .collect();
+    options
+}
+
+fn parse_raw_ssh_options(raw: &str) -> Vec<crate::inventory::SshRawOption> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| {
+                Some(crate::inventory::SshRawOption {
+                    key: item.get("key")?.as_str()?.to_string(),
+                    value: item.get("value")?.as_str()?.to_string(),
+                })
+            })
+            .collect(),
+        serde_json::Value::Object(map) => map
+            .into_iter()
+            .filter_map(|(key, value)| {
+                Some(crate::inventory::SshRawOption {
+                    key,
+                    value: value.as_str()?.to_string(),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_ssh_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "on" => Some(true),
+        "no" | "false" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn ipv4_subnet_key(host: &str) -> String {
@@ -3056,9 +3155,11 @@ fn display_aliases_for_host(
         tags.iter()
             .filter_map(|tag| tag.strip_prefix("alias:").map(str::to_string)),
     );
-    aliases.sort();
-    aliases.dedup();
+    let mut seen = BTreeSet::new();
     aliases
+        .into_iter()
+        .filter(|alias| seen.insert(alias.clone()))
+        .collect()
 }
 
 fn is_safe_ssh_alias(value: &str) -> bool {

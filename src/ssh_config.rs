@@ -26,7 +26,8 @@ pub fn validate_inventory(inv: &Inventory) -> ValidationReport {
     let host_names: HashSet<&str> = inv.hosts.iter().map(|h| h.name.as_str()).collect();
     let mut aliases: HashMap<String, String> = HashMap::new();
 
-    for host in &inv.hosts {
+    let hosts = canonical_hosts(&inv.hosts);
+    for host in &hosts {
         if host.name.trim().is_empty() {
             push(
                 &mut issues,
@@ -47,10 +48,10 @@ pub fn validate_inventory(inv: &Inventory) -> ValidationReport {
             if let Some(existing) = aliases.insert(alias.clone(), host.name.clone()) {
                 push(
                     &mut issues,
-                    "error",
+                    "warning",
                     "duplicate_alias",
                     &format!(
-                        "SSH alias '{}' is used by '{}' and '{}'",
+                        "SSH alias '{}' is used by '{}' and '{}'; generated config will keep the first matching profile",
                         alias, existing, host.name
                     ),
                 );
@@ -131,7 +132,7 @@ pub fn render_ssh_config(inv: &Inventory) -> String {
         .iter()
         .map(|i| (i.name.as_str(), i))
         .collect();
-    let mut hosts = inv.hosts.clone();
+    let mut hosts = canonical_hosts(&inv.hosts);
     hosts.sort_by(|a, b| {
         let ka = group_key(inv, a);
         let kb = group_key(inv, b);
@@ -143,23 +144,36 @@ pub fn render_ssh_config(inv: &Inventory) -> String {
     out.push_str("# Private key material is intentionally never written here.\n\n");
 
     let mut last_group = String::new();
+    let mut used_aliases = HashSet::new();
+    let multi_user_hostnames = multi_user_hostnames(&hosts);
     for host in &hosts {
         let group = group_key(inv, host);
         if group != last_group {
             out.push_str(&format!("# Group: {group}\n"));
             last_group = group;
         }
-        render_host_block(&mut out, host, None, &identity_by_name);
+        let aliases = available_aliases(
+            aliases_for_render(host, &multi_user_hostnames),
+            &mut used_aliases,
+        );
+        render_host_block(&mut out, host, aliases, None, &identity_by_name);
+        if host.users.len() <= 1 {
+            continue;
+        }
         for user in &host.users {
             let alias_suffix = user.alias_suffix.as_deref().unwrap_or(&user.user);
-            let aliases = aliases_for_host(host)
+            let aliases = available_aliases(
+                aliases_for_render(host, &multi_user_hostnames)
                 .into_iter()
                 .map(|alias| format!("{alias}-{alias_suffix}"))
-                .collect::<Vec<_>>();
+                    .collect::<Vec<_>>(),
+                &mut used_aliases,
+            );
             render_host_block(
                 &mut out,
                 host,
-                Some((&user.user, aliases, user.identity.as_deref())),
+                aliases,
+                Some((&user.user, user.identity.as_deref())),
                 &identity_by_name,
             );
         }
@@ -167,16 +181,112 @@ pub fn render_ssh_config(inv: &Inventory) -> String {
     out
 }
 
+fn canonical_hosts(hosts: &[Host]) -> Vec<Host> {
+    let mut merged = Vec::<Host>::new();
+    let mut by_signature = HashMap::<String, usize>::new();
+    for host in hosts {
+        let signature = host_render_signature(host);
+        if let Some(index) = by_signature.get(&signature).copied() {
+            let existing = &mut merged[index];
+            existing.aliases = merge_unique(existing.aliases.clone(), aliases_for_host(host));
+            existing.tags = merge_unique(existing.tags.clone(), host.tags.clone());
+            if let Some(notes) = host.notes.as_deref() {
+                let current = existing.notes.clone().unwrap_or_default();
+                if !current.contains(notes) {
+                    existing.notes = Some(if current.is_empty() {
+                        notes.to_string()
+                    } else {
+                        format!("{current}\n{notes}")
+                    });
+                }
+            }
+        } else {
+            by_signature.insert(signature, merged.len());
+            let mut host = host.clone();
+            host.aliases = aliases_for_host(&host);
+            merged.push(host);
+        }
+    }
+    merged
+}
+
+fn host_render_signature(host: &Host) -> String {
+    serde_json::json!({
+        "host_name": host.host_name,
+        "network": host.network,
+        "users": host.users,
+        "port": host.port,
+        "identity": host.identity,
+        "proxy_jump": host.proxy_jump,
+        "options": host.options,
+    })
+    .to_string()
+}
+
+fn merge_unique(mut left: Vec<String>, right: Vec<String>) -> Vec<String> {
+    let mut seen = left.iter().cloned().collect::<HashSet<_>>();
+    for value in right {
+        if seen.insert(value.clone()) {
+            left.push(value);
+        }
+    }
+    left
+}
+
+fn multi_user_hostnames(hosts: &[Host]) -> HashSet<String> {
+    let mut users_by_hostname = HashMap::<String, HashSet<String>>::new();
+    for host in hosts {
+        let Some(hostname) = probed_hostname_alias(host) else {
+            continue;
+        };
+        let user = primary_user(host).unwrap_or_default();
+        users_by_hostname.entry(hostname).or_default().insert(user);
+    }
+    users_by_hostname
+        .into_iter()
+        .filter_map(|(hostname, users)| (users.len() > 1).then_some(hostname))
+        .collect()
+}
+
+fn aliases_for_render(host: &Host, multi_user_hostnames: &HashSet<String>) -> Vec<String> {
+    let mut aliases = aliases_for_host(host);
+    if let Some(hostname) = probed_hostname_alias(host) {
+        if multi_user_hostnames.contains(&hostname) {
+            if let Some(user) = primary_user(host) {
+                aliases.insert(0, format!("{user}@{hostname}"));
+            }
+        }
+    }
+    merge_unique(Vec::new(), aliases)
+}
+
+fn probed_hostname_alias(host: &Host) -> Option<String> {
+    host.tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix("hostname:").map(str::to_string))
+}
+
+fn primary_user(host: &Host) -> Option<String> {
+    host.users
+        .first()
+        .map(|user| user.user.clone())
+        .filter(|user| !user.trim().is_empty())
+}
+
+fn available_aliases(aliases: Vec<String>, used_aliases: &mut HashSet<String>) -> Vec<String> {
+    aliases
+        .into_iter()
+        .filter(|alias| used_aliases.insert(alias.to_ascii_lowercase()))
+        .collect()
+}
+
 fn render_host_block(
     out: &mut String,
     host: &Host,
-    user_variant: Option<(&str, Vec<String>, Option<&str>)>,
+    aliases: Vec<String>,
+    user_variant: Option<(&str, Option<&str>)>,
     identity_by_name: &HashMap<&str, &SshIdentity>,
 ) {
-    let aliases = user_variant
-        .as_ref()
-        .map(|(_, aliases, _)| aliases.clone())
-        .unwrap_or_else(|| aliases_for_host(host));
     if aliases.is_empty() {
         return;
     }
@@ -185,7 +295,7 @@ fn render_host_block(
         "  HostName {}\n",
         host.host_name.as_deref().unwrap_or(&host.name)
     ));
-    if let Some((user, _, _)) = &user_variant {
+    if let Some((user, _)) = &user_variant {
         out.push_str(&format!("  User {user}\n"));
     } else if host.users.len() == 1 {
         out.push_str(&format!("  User {}\n", host.users[0].user));
@@ -195,7 +305,7 @@ fn render_host_block(
     }
     let identity_name = user_variant
         .as_ref()
-        .and_then(|(_, _, identity)| *identity)
+        .and_then(|(_, identity)| *identity)
         .or(host.identity.as_deref());
     if let Some(identity_name) = identity_name {
         if let Some(identity) = identity_by_name.get(identity_name) {
@@ -227,6 +337,9 @@ fn render_host_block(
     }
     if let Some(value) = host.options.user_known_hosts_file.as_deref() {
         out.push_str(&format!("  UserKnownHostsFile {value}\n"));
+    }
+    for option in &host.options.raw_options {
+        out.push_str(&format!("  {} {}\n", option.key, option.value));
     }
     out.push('\n');
 }
