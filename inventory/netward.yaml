@@ -1,0 +1,59 @@
+# Netward Manager inventory
+networks:
+  - name: home
+    description: Home network
+    tags: [trusted]
+
+routers:
+  - name: main-openwrt
+    hostname: 192.168.1.1
+    network: home
+    openwrt_version: "23.05"
+    model: "OpenWrt Router"
+    lan_interfaces: [br-lan]
+    wan_interfaces: [wan]
+    packages: [dropbear, wireguard-tools, openvpn-openssl]
+    tags: [router, edge]
+
+identities:
+  - name: workstation-ed25519
+    key_type: ed25519
+    owner: yihua
+    identity_file: ~/.ssh/id_ed25519
+    fingerprint: SHA256:replace-me
+    usage: workstation login
+
+hosts:
+  - name: nas
+    aliases: [nas, storage]
+    host_name: 192.168.1.20
+    network: home
+    port: 22
+    identity: workstation-ed25519
+    users:
+      - user: yihua
+    tags: [storage]
+    options:
+      identities_only: true
+      server_alive_interval: 30
+
+vpn_profiles:
+  - name: phone-wg
+    type: wireguard
+    endpoint: vpn.example.net:51820
+    allowed_ips: [10.8.0.2/32]
+    target: main-openwrt
+    deployment_status: planned
+    secret_ref: op://netward/wireguard/phone
+
+trust_relationships:
+  - host: nas
+    user: yihua
+    identity: workstation-ed25519
+    purpose: admin SSH
+    approved: true
+
+render:
+  generated_path: ~/.ssh/config.d/netward.generated
+  include_local_overrides: true
+  group_by: network
