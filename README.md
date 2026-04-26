@@ -46,6 +46,22 @@ Guests can only see aggregate statistics. Login is passwordless: enter an email 
 
 Netward stores runtime data in local SQLite by default. Set `POSTGRES_BACKUP_URL` to enable periodic PostgreSQL backup mirroring.
 
+## Account Isolation
+
+Authenticated users have isolated inventory and settings namespaces. Imported SSH config entries and public keys are tagged with:
+
+- login owner email
+- source machine label
+- source host
+- source account
+- source SSH port
+
+This prevents config or keys downloaded from different machines, accounts, or ports from overwriting one another.
+
+## Initial SSH Import
+
+Configure `.env` with `NETWARD_INITIAL_SSH_*` variables to import an initial host's `~/.ssh/config` and public keys. Leave `NETWARD_INITIAL_SSH_HOST` empty to import from the local machine, or set host/user/port/identity file to import through SSH.
+
 For frontend development:
 
 ```bash

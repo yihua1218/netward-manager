@@ -89,6 +89,10 @@ pub struct HostUser {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SshIdentity {
+    #[serde(default)]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub source_type: Option<String>,
     pub name: String,
     #[serde(default)]
     pub fingerprint: Option<String>,
@@ -104,6 +108,18 @@ pub struct SshIdentity {
     pub usage: Option<String>,
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub host_usage_count: usize,
+    #[serde(default)]
+    pub trusted_host_count: usize,
+    #[serde(default)]
+    pub source_host: Option<String>,
+    #[serde(default)]
+    pub source_user: Option<String>,
+    #[serde(default)]
+    pub source_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

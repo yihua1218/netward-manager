@@ -4,6 +4,7 @@ mod db;
 mod inventory;
 mod models;
 mod ssh_config;
+mod ssh_import;
 mod web;
 
 use anyhow::{bail, Context, Result};
@@ -228,7 +229,11 @@ async fn apply_config(
     }
     if tokio::fs::try_exists(&target).await? {
         let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-        let backup = target.with_extension(format!("backup.{stamp}"));
+        let file_name = target
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("config");
+        let backup = target.with_file_name(format!("{file_name}-{stamp}"));
         tokio::fs::copy(&target, &backup)
             .await
             .with_context(|| format!("backup {}", target.display()))?;

@@ -93,9 +93,88 @@ pre {
   line-height: 1.55;
 }
 
+.compact-preview {
+  min-height: 120px;
+  max-height: 320px;
+  font-size: 12px;
+}
+
 .issue-list {
   display: grid;
   gap: 10px;
+}
+
+.assistant-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 260px;
+  max-height: 360px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid #e5e5ea;
+  border-radius: 8px;
+  background: #f5f5f7;
+}
+
+.assistant-message {
+  max-width: 86%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #ffffff;
+  white-space: pre-wrap;
+}
+
+.assistant-message.from-user {
+  align-self: flex-end;
+  color: #ffffff;
+  background: #0071e3;
+}
+
+.assistant-message.from-assistant {
+  align-self: flex-start;
+}
+
+.topology-list {
+  display: grid;
+  gap: 12px;
+}
+
+.topology-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 44px minmax(170px, 0.75fr) 44px minmax(240px, 1.25fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 96px;
+  padding: 12px;
+  border: 1px solid #e5e5ea;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.topology-network,
+.topology-gateway,
+.topology-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.topology-gateway {
+  padding: 10px;
+  border-radius: 8px;
+  background: #f5f5f7;
+}
+
+.topology-hosts {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+.topology-link {
+  height: 2px;
+  background: linear-gradient(90deg, #0071e3, #20a67a);
 }
 
 @media (max-width: 760px) {
@@ -116,5 +195,15 @@ pre {
   .content {
     width: calc(100% - 24px);
     padding-top: 18px;
+  }
+
+  .topology-row {
+    grid-template-columns: 1fr;
+  }
+
+  .topology-link {
+    width: 2px;
+    height: 22px;
+    justify-self: center;
   }
 }
