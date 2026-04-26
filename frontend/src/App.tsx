@@ -63,7 +63,8 @@ const PATH_TO_KEY: Record<string, string> = {
   '/': 'dashboard',
   '/dashboard': 'dashboard',
   '/inventory': 'inventory',
-  '/config': 'config',
+  '/config': 'settings',
+  '/networks': 'networks',
   '/validation': 'validation',
   '/assistant': 'assistant',
   '/settings': 'settings',
@@ -73,7 +74,7 @@ const PATH_TO_KEY: Record<string, string> = {
 const KEY_TO_PATH: Record<string, string> = {
   dashboard: '/dashboard',
   inventory: '/inventory',
-  config: '/config',
+  networks: '/networks',
   validation: '/validation',
   assistant: '/assistant',
   settings: '/settings',
@@ -307,7 +308,7 @@ const App: React.FC = () => {
     { key: 'dashboard', icon: <DashboardOutlined />, label: t('dashboard') },
     ...(user ? [
       { key: 'inventory', icon: <PartitionOutlined />, label: t('inventory') },
-      { key: 'config', icon: <CodeOutlined />, label: t('ssh_config') },
+      { key: 'networks', icon: <BranchesOutlined />, label: t('networks') },
       { key: 'validation', icon: <CheckCircleOutlined />, label: t('validation') },
     ] : []),
     { key: 'assistant', icon: <RobotOutlined />, label: t('assistant') },
@@ -395,10 +396,10 @@ const App: React.FC = () => {
             />
           )}
           {active === 'assistant' && <AssistantPage />}
-          {active === 'inventory' && user && <InventoryView inventory={inventory} networkReport={networkReport} />}
-          {active === 'config' && user && <ConfigView config={config} diff={diff} />}
+          {active === 'inventory' && user && <InventoryView inventory={inventory} />}
+          {active === 'networks' && user && <NetworksPage report={networkReport} />}
           {active === 'validation' && user && <ValidationView issues={issues} />}
-          {active === 'settings' && user && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} />}
+          {active === 'settings' && user && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} diff={diff} inventory={inventory} networkReport={networkReport} />}
           {active === 'about' && <AboutView summary={summary} />}
         </Content>
         <Footer style={{ textAlign: 'center', background: 'transparent' }}>
@@ -476,10 +477,10 @@ function Dashboard({
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
             <Card title={t('readiness')} className="soft-card">
               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
                   <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
                 </Button>
-                <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
                   <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
                 </Button>
                 <Text type="secondary">{t('database_hint')}</Text>
@@ -552,7 +553,6 @@ function Dashboard({
                 </Space>
               </Card>
             )}
-            <AssistantCard compact />
           </Space>
         </Col>
       </Row>
@@ -964,7 +964,7 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
   });
 }
 
-function InventoryView({ inventory, networkReport }: { inventory: Inventory; networkReport: NetworkReport }) {
+function InventoryView({ inventory }: { inventory: Inventory }) {
   const { t } = useTranslation();
   return (
     <>
@@ -973,13 +973,24 @@ function InventoryView({ inventory, networkReport }: { inventory: Inventory; net
         items={[
           { key: 'hosts', label: t('ssh_hosts'), children: <SshHostsView rows={inventory.hosts} /> },
           { key: 'routers', label: t('routers'), children: <RoutersView rows={inventory.routers} /> },
-          { key: 'networks', label: t('networks'), children: <NetworksView report={networkReport} /> },
           { key: 'identities', label: t('identities'), children: <IdentitiesView rows={inventory.identities} /> },
-          { key: 'vpn', label: t('vpn_profiles'), children: <GenericTable rows={inventory.vpn_profiles} /> },
           { key: 'trust', label: t('trust_links'), children: <GenericTable rows={inventory.trust_relationships} /> },
         ]}
       />
     </>
+  );
+}
+
+function NetworksPage({ report }: { report: NetworkReport }) {
+  const { t } = useTranslation();
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <div className="page-title">
+        <Title level={2}>{t('networks')}</Title>
+        <Paragraph type="secondary">{t('network_identity_hint')}</Paragraph>
+      </div>
+      <NetworksView report={report} />
+    </Space>
   );
 }
 
@@ -1140,8 +1151,14 @@ function IssueList({ issues }: { issues: any[] }) {
 function NetworksView({ report }: { report: NetworkReport }) {
   const { t } = useTranslation();
   const [familyFilter, setFamilyFilter] = useState('all');
-  const networks = (report.networks || []).filter((network) => familyFilter === 'all' || network.ip_family === familyFilter);
-  const defaultRoutes = (report.routes || []).filter((route) => route.destination === 'default');
+  const visibleReportNetworks = (report.networks || []).filter((network) => !isHiddenInfrastructureNetwork(network));
+  const hiddenHostIds = new Set(
+    (report.networks || [])
+      .filter((network) => isHiddenInfrastructureNetwork(network))
+      .flatMap((network) => (network.hosts || []).map((host: any) => host.host_id)),
+  );
+  const networks = visibleReportNetworks.filter((network) => familyFilter === 'all' || network.ip_family === familyFilter);
+  const defaultRoutes = (report.routes || []).filter((route) => route.destination === 'default' && !isHiddenInfrastructureRoute(route, hiddenHostIds));
 
   return (
     <Tabs
@@ -1167,6 +1184,9 @@ function NetworksView({ report }: { report: NetworkReport }) {
                 </Space>
               </Card>
               <Card title={t('network_topology')} className="soft-card">
+                <NetworkTopologyGraph networks={networks} routes={defaultRoutes} vpns={report.vpns || []} />
+              </Card>
+              <Card title={t('topology_table')} className="soft-card">
                 <div className="topology-list">
                   {networks.map((network) => (
                     <div className="topology-row" key={network.key}>
@@ -1248,6 +1268,79 @@ function NetworksView({ report }: { report: NetworkReport }) {
   );
 }
 
+function NetworkTopologyGraph({ networks, routes, vpns }: { networks: Array<Record<string, any>>; routes: Array<Record<string, any>>; vpns: Array<Record<string, any>> }) {
+  const { t } = useTranslation();
+  const internetRouters = new Set(
+    routes
+      .filter((route) => !route.gateway_ip || ['pppoe', 'vpn'].includes(route.route_kind))
+      .map((route) => route.host_alias)
+      .filter(Boolean),
+  );
+  const routers = Array.from(new Set([
+    ...routes.map((route) => route.host_alias).filter(Boolean),
+    ...networks.flatMap((network) => (network.hosts || []).map((host: any) => host.host_alias).filter(Boolean)),
+    ...vpns.map((vpn) => vpn.host_alias).filter(Boolean),
+  ])).slice(0, 18);
+  const visibleNetworks = networks.slice(0, 12);
+  const vpnLinks = vpns.filter((vpn) => isOpenVpnEnabled(vpn)).slice(0, 10);
+
+  return (
+    <div className="network-graph">
+      <div className="graph-column">
+        <div className="graph-node internet-node">{t('internet')}</div>
+      </div>
+      <div className="graph-column router-column">
+        {routers.map((router) => {
+          const route = routes.find((item) => item.host_alias === router);
+          const directInternet = internetRouters.has(router);
+          const kind = route?.route_kind || 'ethernet';
+          return (
+            <div key={router} className="router-graph-row">
+              <span className={`graph-edge ${directInternet ? 'internet-edge' : 'lan-edge'} ${graphEdgeClass(kind)}`} />
+              <div className="graph-node router-node">
+                <CloudServerOutlined />
+                <span>{router}</span>
+                {directInternet ? <Tag color="green">{t('internet')}</Tag> : <Tag>{t('via_lan')}</Tag>}
+              </div>
+            </div>
+          );
+        })}
+        {!routers.length && <Text type="secondary">{t('no_network_probe_data')}</Text>}
+      </div>
+      <div className="graph-column network-column">
+        {visibleNetworks.map((network) => {
+          const kinds = network.interface_kinds || [];
+          const edgeKind = kinds.includes('wifi') ? 'wifi' : kinds.includes('vpn') ? 'vpn' : kinds.includes('pppoe') ? 'pppoe' : 'ethernet';
+          return (
+            <div key={network.key} className="network-graph-row">
+              <span className={`graph-edge ${graphEdgeClass(edgeKind)}`} />
+              <div className="graph-node subnet-node">
+                <Text strong>{network.network_cidr}</Text>
+                <Text type="secondary">{network.gateway_ip || t('no_direct_internet')}</Text>
+                <Space wrap size={4}>
+                  {kinds.map((kind: string) => <Tag key={kind} color={networkKindColor(kind)}>{displayNetworkKind(kind, t)}</Tag>)}
+                </Space>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {!!vpnLinks.length && (
+        <div className="graph-vpn-layer">
+          <Text strong>{t('vpn_tunnels')}</Text>
+          <Space wrap>
+            {vpnLinks.map((vpn) => (
+              <Tag key={`${vpn.host_alias}-${vpn.config_path}`} color="purple">
+                {vpn.host_alias} ⇢ {vpn.remote || vpn.tunnel_network || vpn.mode || 'OpenVPN'}
+              </Tag>
+            ))}
+          </Space>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function RouterClientsView({ rows }: { rows: Array<Record<string, any>> }) {
   const { t } = useTranslation();
   return (
@@ -1309,6 +1402,7 @@ function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
   const modeOptions = optionsWithCounts(rows, (row) => row.mode || 'unknown');
   const statusOptions = optionsWithCounts(rows, (row) => row.status || 'unknown');
   const protoOptions = optionsWithCounts(rows, (row) => row.proto || 'unknown');
+  const groupedRows = groupOpenVpnRows(filteredRows);
 
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
@@ -1334,17 +1428,37 @@ function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
       <Card title={t('openvpn_connections')} className="soft-card table-card">
         <Table
           size="small"
-          rowKey={(row) => `${row.host_alias}-${row.config_path}`}
-          dataSource={filteredRows}
+          rowKey={(row) => row.group_key}
+          dataSource={groupedRows}
           expandable={{
-            expandedRowRender: (row) => <pre className="config-preview compact-preview">{row.raw_config || '-'}</pre>,
+            expandedRowRender: (group) => (
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <Table
+                  size="small"
+                  pagination={false}
+                  rowKey={(row: any) => `${row.host_alias}-${row.config_path}`}
+                  dataSource={group.instances}
+                  columns={[
+                    { title: t('host'), dataIndex: 'host_alias' },
+                    { title: t('status'), dataIndex: 'status', render: (v) => <Tag color={v === 'running' ? 'green' : v === 'detected' ? 'blue' : 'default'}>{v || '-'}</Tag> },
+                    { title: t('enabled'), dataIndex: 'enabled', render: (v) => v || '-' },
+                    { title: t('config_path'), dataIndex: 'config_path', ellipsis: true },
+                    { title: t('proto'), dataIndex: 'proto', render: (v) => v || '-' },
+                    { title: t('remote'), dataIndex: 'remote', render: (v) => v || '-' },
+                    { title: t('routes'), dataIndex: 'routes', render: (items?: string[]) => (items || []).length ? (items || []).join(', ') : '-' },
+                  ]}
+                />
+                <pre className="config-preview compact-preview">{group.instances.map((row: any) => `# ${row.host_alias} ${row.config_path}\n${row.raw_config || '-'}`).join('\n\n')}</pre>
+              </Space>
+            ),
           }}
           columns={[
-            { title: t('host'), dataIndex: 'host_alias' },
+            { title: t('vpn_service'), dataIndex: 'service_name', ellipsis: true },
+            { title: t('source_hosts'), dataIndex: 'hosts', render: (hosts: string[]) => <Space wrap size={4}>{hosts.slice(0, 4).map((host) => <Tag key={host}>{host}</Tag>)}{hosts.length > 4 && <Tag>{`+${hosts.length - 4}`}</Tag>}</Space> },
             { title: t('mode'), dataIndex: 'mode', render: (v) => <Tag color={v === 'server' ? 'blue' : 'green'}>{v || '-'}</Tag> },
             { title: t('status'), dataIndex: 'status', render: (v) => <Tag color={v === 'running' ? 'green' : v === 'detected' ? 'blue' : 'default'}>{v || '-'}</Tag> },
             { title: t('enabled'), dataIndex: 'enabled', render: (v) => v || '-' },
-            { title: t('config_path'), dataIndex: 'config_path', ellipsis: true },
+            { title: t('configs_count'), dataIndex: 'configs_count' },
             { title: t('proto'), dataIndex: 'proto', render: (v) => v || '-' },
             { title: t('interface'), dataIndex: 'dev', render: (v) => v || '-' },
             { title: t('remote'), dataIndex: 'remote', render: (v) => v || '-' },
@@ -1354,7 +1468,7 @@ function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
           ]}
         />
       </Card>
-      {!filteredRows.length && <Alert type="info" showIcon message={t('no_openvpn_data')} />}
+      {!groupedRows.length && <Alert type="info" showIcon message={t('no_openvpn_data')} />}
     </Space>
   );
 }
@@ -1803,7 +1917,7 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
       window.history.pushState({}, '', '/inventory');
       window.location.reload();
     } else if (selected === 'open_config') {
-      window.history.pushState({}, '', '/config');
+      window.history.pushState({}, '', '/settings');
       window.location.reload();
     } else {
       message.info(t('issue_action_recorded'));
@@ -1845,7 +1959,25 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
   );
 }
 
-function SettingsView({ settings, onRunBackup, email, isAdmin }: { settings: Settings | null; onRunBackup: () => void; email: string; isAdmin: boolean }) {
+function SettingsView({
+  settings,
+  onRunBackup,
+  email,
+  isAdmin,
+  config,
+  diff,
+  inventory,
+  networkReport,
+}: {
+  settings: Settings | null;
+  onRunBackup: () => void;
+  email: string;
+  isAdmin: boolean;
+  config: string;
+  diff: string;
+  inventory: Inventory;
+  networkReport: NetworkReport;
+}) {
   const { t } = useTranslation();
   const [running, setRunning] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -1915,7 +2047,12 @@ function SettingsView({ settings, onRunBackup, email, isAdmin }: { settings: Set
   return (
     <>
       <Title level={2}>{t('settings')}</Title>
-      <Row gutter={[16, 16]}>
+      <Tabs
+        items={[
+          {
+            key: 'general',
+            label: t('app_settings'),
+            children: <Row gutter={[16, 16]}>
         {isAdmin && <Col xs={24} lg={10}>
           <Card title={t('runtime')} className="soft-card">
             <Space direction="vertical" style={{ width: '100%' }}>
@@ -2011,7 +2148,25 @@ function SettingsView({ settings, onRunBackup, email, isAdmin }: { settings: Set
             />
           </Card>
         </Col>}
-      </Row>
+            </Row>,
+          },
+          {
+            key: 'ssh',
+            label: t('ssh_config'),
+            children: <ConfigView config={config} diff={diff} />,
+          },
+          {
+            key: 'vpn',
+            label: t('vpn_profiles'),
+            children: (
+              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                <GenericTable rows={inventory.vpn_profiles} />
+                <NetworkVpnView rows={networkReport.vpns || []} />
+              </Space>
+            ),
+          },
+        ]}
+      />
     </>
   );
 }
@@ -2153,6 +2308,146 @@ function displayReportStatus(status: string, t: (key: string, options?: any) => 
   const key = `report_status_${status}`;
   const translated = t(key);
   return translated === key ? status : translated;
+}
+
+function graphEdgeClass(kind?: string) {
+  if (kind === 'wifi') return 'wireless-edge';
+  if (kind === 'vpn') return 'tunnel-edge';
+  if (kind === 'pppoe') return 'wan-edge';
+  return 'coax-edge';
+}
+
+function groupOpenVpnRows(rows: Array<Record<string, any>>) {
+  const groups = new Map<string, any>();
+  for (const row of rows) {
+    const key = openVpnGroupKey(row);
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        group_key: key,
+        service_name: openVpnServiceName(row),
+        mode: row.mode || 'unknown',
+        status: row.status || 'unknown',
+        enabled: row.enabled || '-',
+        proto: row.proto || '-',
+        dev: row.dev || '-',
+        remote: row.remote || '-',
+        local_port: row.local_port || '-',
+        tunnel_network: row.tunnel_network || '-',
+        routes: uniqueValues(row.routes || []),
+        hosts: uniqueValues([row.host_alias].filter(Boolean)),
+        configs_count: 1,
+        instances: [row],
+      });
+      continue;
+    }
+    existing.instances.push(row);
+    existing.hosts = uniqueValues([...existing.hosts, row.host_alias].filter(Boolean));
+    existing.configs_count = existing.instances.length;
+    existing.status = bestOpenVpnStatus([...existing.instances.map((item: any) => item.status)]);
+    existing.enabled = summarizeOpenVpnEnabled(existing.instances);
+    existing.proto = summarizeValues(existing.instances.map((item: any) => item.proto));
+    existing.dev = summarizeValues(existing.instances.map((item: any) => item.dev));
+    existing.remote = summarizeValues(existing.instances.map((item: any) => item.remote));
+    existing.local_port = summarizeValues(existing.instances.map((item: any) => item.local_port));
+    existing.tunnel_network = summarizeValues(existing.instances.map((item: any) => item.tunnel_network));
+    existing.routes = uniqueValues(existing.instances.flatMap((item: any) => item.routes || []));
+  }
+  return Array.from(groups.values()).sort((a, b) => {
+    if (a.mode !== b.mode) return String(a.mode).localeCompare(String(b.mode));
+    return String(a.service_name).localeCompare(String(b.service_name));
+  });
+}
+
+function openVpnGroupKey(row: Record<string, any>) {
+  const mode = normalizeGroupValue(row.mode);
+  const proto = normalizeGroupValue(row.proto);
+  const dev = normalizeGroupValue(row.dev);
+  if (mode === 'server') {
+    return [
+      'server',
+      normalizeGroupValue(row.local_port || '1194'),
+      normalizeNetworkToken(row.tunnel_network),
+      dev,
+      proto,
+    ].join('|');
+  }
+  return [
+    mode,
+    normalizeGroupValue(row.remote),
+    normalizeNetworkToken(row.tunnel_network),
+    dev,
+    proto,
+  ].join('|');
+}
+
+function openVpnServiceName(row: Record<string, any>) {
+  const mode = row.mode || 'unknown';
+  if (mode === 'server') {
+    return `OpenVPN server ${row.local_port || '1194'} ${row.tunnel_network || row.dev || ''}`.trim();
+  }
+  return `OpenVPN client ${row.remote || row.tunnel_network || row.dev || row.host_alias || ''}`.trim();
+}
+
+function normalizeGroupValue(value: unknown) {
+  return String(value || 'unknown').trim().toLowerCase();
+}
+
+function normalizeNetworkToken(value: unknown) {
+  const text = normalizeGroupValue(value);
+  return text.replace(/\s+/g, ' ');
+}
+
+function uniqueValues(values: unknown[]) {
+  return Array.from(new Set(values.map((value) => String(value || '').trim()).filter(Boolean)));
+}
+
+function summarizeValues(values: unknown[]) {
+  const unique = uniqueValues(values);
+  if (!unique.length) return '-';
+  if (unique.length === 1) return unique[0];
+  return unique.join(', ');
+}
+
+function bestOpenVpnStatus(statuses: unknown[]) {
+  const unique = uniqueValues(statuses);
+  if (unique.includes('running')) return 'running';
+  if (unique.includes('detected')) return 'detected';
+  return unique[0] || 'unknown';
+}
+
+function summarizeOpenVpnEnabled(rows: Array<Record<string, any>>) {
+  const enabledCount = rows.filter(isOpenVpnEnabled).length;
+  if (enabledCount === rows.length) return '1';
+  if (enabledCount === 0) return '0';
+  return `${enabledCount}/${rows.length}`;
+}
+
+function isHiddenInfrastructureNetwork(network: Record<string, any>) {
+  const cidr = String(network.network_cidr || '').toLowerCase();
+  if (cidr === '127.0.0.0/8' || cidr === '::1/128' || cidr === 'localhost') return true;
+  if (cidr.startsWith('172.17.') || cidr.startsWith('172.18.') || cidr.startsWith('172.19.')) return true;
+  if (cidr.startsWith('169.254.')) return true;
+  return (network.hosts || []).some((host: any) => isHiddenInfrastructureInterface(host.interface_name));
+}
+
+function isHiddenInfrastructureRoute(route: Record<string, any>, hiddenHostIds: Set<string>) {
+  if (hiddenHostIds.has(route.host_entry_id)) return true;
+  return isHiddenInfrastructureInterface(route.interface_name);
+}
+
+function isHiddenInfrastructureInterface(interfaceName?: string) {
+  const name = String(interfaceName || '').toLowerCase();
+  return (
+    name === 'lo' ||
+    name.startsWith('docker') ||
+    name.startsWith('br-') ||
+    name.startsWith('veth') ||
+    name.startsWith('virbr') ||
+    name.startsWith('podman') ||
+    name.startsWith('cni') ||
+    name.includes('container')
+  );
 }
 
 function isOpenVpnEnabled(row: Record<string, any>) {

@@ -647,10 +647,17 @@ async fn update_problem_report(
     }
     let status = payload.status.unwrap_or_else(|| "open".to_string());
     if !matches!(status.as_str(), "open" | "read" | "handled" | "closed") {
-        return error(StatusCode::BAD_REQUEST, anyhow!("unsupported report status"));
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("unsupported report status"),
+        );
     }
-    let mark_read = payload.mark_read.unwrap_or(matches!(status.as_str(), "read" | "handled" | "closed"));
-    let mark_handled = payload.mark_handled.unwrap_or(matches!(status.as_str(), "handled" | "closed"));
+    let mark_read = payload
+        .mark_read
+        .unwrap_or(matches!(status.as_str(), "read" | "handled" | "closed"));
+    let mark_handled = payload
+        .mark_handled
+        .unwrap_or(matches!(status.as_str(), "handled" | "closed"));
     match sqlx::query(
         "UPDATE user_problem_reports
          SET status = ?,
@@ -1914,10 +1921,7 @@ fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &s
         || lower.contains("身分")
     {
         "FAQ - missing_identity: an SSH Host entry references an IdentityFile/key name that is not present in the managed identity inventory. This usually happens when an imported ~/.ssh/config has IdentityFile win-amd, but the matching public/private key was not imported for that same user/source. Fix it by importing the missing key, correcting the host IdentityFile value, generating a user key in Settings, or merging/archive stale duplicate hosts after verification."
-    } else if lower.contains("openwrt")
-        || lower.contains("router")
-        || lower.contains("路由")
-    {
+    } else if lower.contains("openwrt") || lower.contains("router") || lower.contains("路由") {
         "For OpenWrt routers, run Probe Login on reachable SSH Hosts. Netward will detect OpenWrt, router inventory, interfaces, clients, DHCP leases, ARP/neigh entries, OpenVPN, and network topology."
     } else if lower.contains("key") || lower.contains("金鑰") || lower.contains("identity") {
         "For key audit, open Inventory > Identities. It shows where each key is stored, how many SSH Hosts use it as IdentityFile, and how many hosts trust it through authorized_keys."

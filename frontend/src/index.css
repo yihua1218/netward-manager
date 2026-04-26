@@ -217,6 +217,99 @@ pre {
   gap: 12px;
 }
 
+.network-graph {
+  position: relative;
+  display: grid;
+  grid-template-columns: 150px minmax(220px, 0.85fr) minmax(260px, 1.15fr);
+  gap: 28px;
+  min-height: 360px;
+  overflow-x: auto;
+  padding: 20px;
+  border: 1px solid #e5e5ea;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #fbfbfd 0%, #f5f5f7 100%);
+}
+
+.graph-column {
+  display: grid;
+  align-content: center;
+  gap: 14px;
+}
+
+.router-column,
+.network-column {
+  align-content: start;
+}
+
+.graph-node {
+  min-height: 64px;
+  padding: 12px;
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+
+.internet-node {
+  display: grid;
+  place-items: center;
+  min-height: 96px;
+  color: #ffffff;
+  background: #1d1d1f;
+}
+
+.router-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.subnet-node {
+  display: grid;
+  gap: 6px;
+}
+
+.router-graph-row,
+.network-graph-row {
+  display: grid;
+  grid-template-columns: 46px minmax(180px, 1fr);
+  align-items: center;
+}
+
+.graph-edge {
+  height: 0;
+  border-top: 4px solid #6e6e73;
+}
+
+.coax-edge {
+  border-top: 6px double #424245;
+}
+
+.wireless-edge {
+  border-top: 3px dashed #34c759;
+}
+
+.tunnel-edge {
+  border-top: 4px dashed #af52de;
+}
+
+.wan-edge,
+.internet-edge {
+  border-top-color: #0071e3;
+}
+
+.lan-edge {
+  opacity: 0.72;
+}
+
+.graph-vpn-layer {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed #d2d2d7;
+}
+
 .topology-row {
   display: grid;
   grid-template-columns: minmax(180px, 1fr) 44px minmax(170px, 0.75fr) 44px minmax(240px, 1.25fr);
