@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Avatar,
   Badge,
   Button,
   Card,
   Col,
   ConfigProvider,
+  Dropdown,
   Input,
   Layout,
+  List,
   Menu,
   Modal,
   Progress,
@@ -18,18 +21,25 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
 import {
   ApiOutlined,
   BranchesOutlined,
+  BulbOutlined,
   CheckCircleOutlined,
   CloudServerOutlined,
   CodeOutlined,
   DashboardOutlined,
+  DislikeOutlined,
+  EditOutlined,
+  FieldBinaryOutlined,
+  GlobalOutlined,
   InfoCircleOutlined,
   KeyOutlined,
+  LikeOutlined,
   LockOutlined,
   LoginOutlined,
   LogoutOutlined,
@@ -40,6 +50,8 @@ import {
   RobotOutlined,
   SendOutlined,
   TeamOutlined,
+  UserOutlined,
+  ClockCircleOutlined,
 } from '@ant-design/icons';
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
@@ -53,6 +65,7 @@ const PATH_TO_KEY: Record<string, string> = {
   '/inventory': 'inventory',
   '/config': 'config',
   '/validation': 'validation',
+  '/assistant': 'assistant',
   '/settings': 'settings',
   '/about': 'about',
   '/login': 'dashboard',
@@ -62,6 +75,7 @@ const KEY_TO_PATH: Record<string, string> = {
   inventory: '/inventory',
   config: '/config',
   validation: '/validation',
+  assistant: '/assistant',
   settings: '/settings',
   about: '/about',
 };
@@ -104,6 +118,18 @@ type Settings = {
   admin_email?: string;
 };
 type HostGroup = { key: string; label: string; host_ids: string[] };
+type ProblemReport = {
+  id: string;
+  owner_email?: string;
+  category: string;
+  subject: string;
+  details: string;
+  status: string;
+  read_at?: string;
+  handled_at?: string;
+  admin_reply?: string;
+  created_at: string;
+};
 
 const emptyInventory: Inventory = {
   networks: [],
@@ -116,12 +142,13 @@ const emptyInventory: Inventory = {
 
 const App: React.FC = () => {
   const { t, i18n } = useTranslation();
-  const { user, loading: authLoading, requestMagicLink, verifyToken, logout, authParams } = useAuth();
+  const { user, loading: authLoading, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
   const [active, setActive] = useState(PATH_TO_KEY[window.location.pathname] || 'dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
   const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [] });
   const [summary, setSummary] = useState<Summary | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [problemReports, setProblemReports] = useState<ProblemReport[]>([]);
   const [config, setConfig] = useState('');
   const [diff, setDiff] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
@@ -143,19 +170,22 @@ const App: React.FC = () => {
         setConfig('');
         setDiff('');
         setSettings(null);
+        setProblemReports([]);
         return;
       }
 
-      const [inventoryRes, networkRes, previewRes, diffRes] = await Promise.all([
+      const [inventoryRes, networkRes, previewRes, diffRes, reportsRes] = await Promise.all([
         axios.get('/api/inventory', { params: authParams() }),
         axios.get('/api/networks', { params: authParams() }),
         axios.get('/api/config/preview', { params: authParams() }),
         axios.get('/api/config/diff', { params: authParams() }),
+        axios.get('/api/problem-reports', { params: authParams() }),
       ]);
       setInventory(inventoryRes.data);
       setNetworkReport(networkRes.data || { networks: [], routes: [], vpns: [], router_clients: [] });
       setConfig(previewRes.data.config || '');
       setDiff(diffRes.data.diff || '');
+      setProblemReports(reportsRes.data.reports || []);
 
       if (user.role === 'admin') {
         const settingsRes = await axios.get('/api/settings', { params: authParams() });
@@ -203,6 +233,11 @@ const App: React.FC = () => {
     }
   };
 
+  const navigateTo = (key: string) => {
+    setActive(key);
+    window.history.pushState({}, '', KEY_TO_PATH[key] || '/dashboard');
+  };
+
   const handleLogin = async () => {
     if (!loginEmail.trim()) return;
     setLoginSending(true);
@@ -218,6 +253,34 @@ const App: React.FC = () => {
     } finally {
       setLoginSending(false);
     }
+  };
+
+  const changeLanguage = async (lng: string) => {
+    i18n.changeLanguage(lng);
+    if (!user) {
+      localStorage.setItem('i18n_lang', lng);
+      return;
+    }
+
+    try {
+      await axios.put('/api/user-settings', { key: 'preferred_language', value: lng }, { params: authParams() });
+      await refreshUser();
+    } catch {
+      message.error(t('language_update_failed'));
+    }
+  };
+
+  useEffect(() => {
+    if (user?.preferred_language) {
+      i18n.changeLanguage(user.preferred_language);
+    }
+  }, [i18n, user?.preferred_language]);
+
+  const languageMenu = {
+    items: [
+      { key: 'en', label: 'English', onClick: () => changeLanguage('en') },
+      { key: 'zh-TW', label: '繁體中文', onClick: () => changeLanguage('zh-TW') },
+    ],
   };
 
   const issues = summary?.validation?.issues || [];
@@ -247,6 +310,7 @@ const App: React.FC = () => {
       { key: 'config', icon: <CodeOutlined />, label: t('ssh_config') },
       { key: 'validation', icon: <CheckCircleOutlined />, label: t('validation') },
     ] : []),
+    { key: 'assistant', icon: <RobotOutlined />, label: t('assistant') },
     ...(user ? [{ key: 'settings', icon: <SettingOutlined />, label: t('settings') }] : []),
     { key: 'about', icon: <InfoCircleOutlined />, label: t('about') },
   ];
@@ -277,23 +341,13 @@ const App: React.FC = () => {
             mode="horizontal"
             selectedKeys={[active]}
             onClick={(item) => {
-              setActive(item.key);
-              window.history.pushState({}, '', KEY_TO_PATH[item.key] || '/dashboard');
+              navigateTo(item.key);
             }}
             style={{ flex: 1, minWidth: 0, borderBottom: 0, background: 'transparent' }}
             items={menuItems}
           />
           {user ? (
             <Space>
-              <Select
-                size="small"
-                value={i18n.language}
-                onChange={(lng) => {
-                  i18n.changeLanguage(lng);
-                  localStorage.setItem('netward_lang', lng);
-                }}
-                options={[{ value: 'zh-TW', label: '繁中' }, { value: 'en', label: 'EN' }]}
-              />
               <Tag color={user.role === 'admin' ? 'blue' : 'green'}>{user.role}</Tag>
               <Text className="user-email">{user.email}</Text>
               <Button icon={<LogoutOutlined />} onClick={logout} />
@@ -311,6 +365,9 @@ const App: React.FC = () => {
               </Button>
             </Space.Compact>
           )}
+          <Dropdown menu={languageMenu} placement="bottomRight">
+            <Button type="text" icon={<GlobalOutlined />}>{i18n.language === 'en' ? 'EN' : '繁中'}</Button>
+          </Dropdown>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={load} />
         </Header>
         <Content className="content">
@@ -331,8 +388,13 @@ const App: React.FC = () => {
               warningCount={warningCount}
               inventory={inventory}
               isGuest={!user}
+              reports={problemReports}
+              isAdmin={user?.role === 'admin'}
+              onOpenValidation={() => navigateTo('validation')}
+              onRefresh={load}
             />
           )}
+          {active === 'assistant' && <AssistantPage />}
           {active === 'inventory' && user && <InventoryView inventory={inventory} networkReport={networkReport} />}
           {active === 'config' && user && <ConfigView config={config} diff={diff} />}
           {active === 'validation' && user && <ValidationView issues={issues} />}
@@ -353,14 +415,36 @@ function Dashboard({
   warningCount,
   inventory,
   isGuest,
+  reports,
+  isAdmin,
+  onOpenValidation,
+  onRefresh,
 }: {
   metrics: Array<{ title: string; value: number; icon: React.ReactNode }>;
   errorCount: number;
   warningCount: number;
   inventory: Inventory;
   isGuest: boolean;
+  reports: ProblemReport[];
+  isAdmin?: boolean;
+  onOpenValidation: () => void;
+  onRefresh: () => void;
 }) {
   const { t } = useTranslation();
+  const { authParams } = useAuth();
+  const [reportReplies, setReportReplies] = useState<Record<string, string>>({});
+  const unreadReports = reports.filter((report) => !report.read_at).length;
+  const openReports = reports.filter((report) => report.status !== 'closed' && report.status !== 'handled').length;
+  const updateReport = async (report: ProblemReport, status: string, adminReply?: string) => {
+    await axios.put(`/api/problem-reports/${report.id}`, {
+      status,
+      admin_reply: adminReply,
+      mark_read: true,
+      mark_handled: status === 'handled' || status === 'closed' || Boolean(adminReply?.trim()),
+    }, { params: authParams() });
+    message.success(t('report_updated'));
+    onRefresh();
+  };
   return (
     <>
       <div className="page-title">
@@ -388,33 +472,89 @@ function Dashboard({
         ))}
       </Row>
       <Row gutter={[16, 16]}>
-        <Col xs={24} lg={9}>
-          <Card title={t('readiness')} className="soft-card">
-            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? `${errorCount} blocking issue(s)` : 'No blocking validation errors'} />
-              <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? `${warningCount} warning(s)` : 'No warnings'} />
-              <Text type="secondary">SQLite is the primary local database. PostgreSQL backup is optional and environment-driven.</Text>
-            </Space>
-          </Card>
-        </Col>
-        {!isGuest && (
-          <Col xs={24} lg={15}>
-            <Card title="Recent Inventory" className="soft-card table-card">
-              <Table
-                size="small"
-                rowKey="name"
-                pagination={false}
-                dataSource={[...inventory.hosts, ...inventory.routers].slice(0, 8)}
-                columns={[
-                  { title: t('name'), dataIndex: 'name' },
-                  { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || row.hostname || '-' },
-                  { title: t('networks'), dataIndex: 'network', render: (v) => v || '-' },
-                  { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
-                ]}
-              />
+        <Col xs={24} lg={15}>
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Card title={t('readiness')} className="soft-card">
+              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                  <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
+                </Button>
+                <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                  <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
+                </Button>
+                <Text type="secondary">{t('database_hint')}</Text>
+              </Space>
             </Card>
-          </Col>
-        )}
+            {!isGuest && (
+              <Card title="Recent Inventory" className="soft-card table-card">
+                <Table
+                  size="small"
+                  rowKey="name"
+                  pagination={false}
+                  dataSource={[...inventory.hosts, ...inventory.routers].slice(0, 8)}
+                  columns={[
+                    { title: t('name'), dataIndex: 'name' },
+                    { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || row.hostname || '-' },
+                    { title: t('networks'), dataIndex: 'network', render: (v) => v || '-' },
+                    { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
+                  ]}
+                />
+              </Card>
+            )}
+          </Space>
+        </Col>
+        <Col xs={24} lg={9}>
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            {!isGuest && (
+              <Card title={isAdmin ? t('all_problem_reports') : t('my_problem_reports')} className="soft-card table-card">
+                <Table
+                  size="small"
+                  rowKey="id"
+                  pagination={{ pageSize: 4 }}
+                  dataSource={reports.slice(0, 20)}
+                  columns={[
+                    ...(isAdmin ? [{ title: t('user'), dataIndex: 'owner_email', ellipsis: true, render: (v: string) => v || t('guest_view') }] : []),
+                    { title: t('report_subject'), dataIndex: 'subject', ellipsis: true },
+                    { title: t('status'), dataIndex: 'status', render: (v: string) => <Tag color={reportStatusColor(v)}>{displayReportStatus(v, t)}</Tag> },
+                    ...(isAdmin ? [{
+                      title: t('suggested_action'),
+                      render: (_: unknown, row: ProblemReport) => (
+                        <Space>
+                          <Button size="small" onClick={() => updateReport(row, 'read')}>{t('mark_read')}</Button>
+                          <Button size="small" onClick={() => updateReport(row, 'handled')}>{t('mark_handled')}</Button>
+                        </Space>
+                      ),
+                    }] : []),
+                  ]}
+                  expandable={{
+                    expandedRowRender: (row) => (
+                      <Space direction="vertical" style={{ width: '100%' }}>
+                        <Text>{row.details}</Text>
+                        {row.admin_reply && <Alert type="success" showIcon message={t('admin_reply')} description={row.admin_reply} />}
+                        <Text type="secondary">{`${t('created')}: ${row.created_at}`}</Text>
+                        {isAdmin && (
+                          <Space.Compact style={{ width: '100%' }}>
+                            <Input
+                              value={reportReplies[row.id] ?? row.admin_reply ?? ''}
+                              onChange={(event) => setReportReplies((prev) => ({ ...prev, [row.id]: event.target.value }))}
+                              placeholder={t('admin_reply')}
+                            />
+                            <Button onClick={() => updateReport(row, 'handled', reportReplies[row.id] ?? row.admin_reply ?? '')}>{t('reply')}</Button>
+                          </Space.Compact>
+                        )}
+                      </Space>
+                    ),
+                  }}
+                />
+                <Space wrap style={{ padding: 12 }}>
+                  <Tag color={unreadReports ? 'red' : 'green'}>{t('unread_reports_count', { count: unreadReports })}</Tag>
+                  <Tag color={openReports ? 'orange' : 'green'}>{t('open_reports_count', { count: openReports })}</Tag>
+                </Space>
+              </Card>
+            )}
+            <AssistantCard compact />
+          </Space>
+        </Col>
       </Row>
     </>
   );
@@ -486,10 +626,7 @@ function AboutView({ summary }: { summary: Summary | null }) {
         </Col>
       </Row>
       <Row gutter={[16, 16]}>
-        <Col xs={24} lg={13}>
-          <AssistantCard />
-        </Col>
-        <Col xs={24} lg={11}>
+        <Col xs={24} lg={12}>
           <Card className="soft-card" title={t('report_problem')}>
             <Space direction="vertical" style={{ width: '100%' }}>
               <Select
@@ -508,53 +645,323 @@ function AboutView({ summary }: { summary: Summary | null }) {
             </Space>
           </Card>
         </Col>
+        <Col xs={24} lg={12}>
+          <Card className="soft-card" title={t('faq')}>
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Alert
+                type="info"
+                showIcon
+                message="missing_identity"
+                description={t('faq_missing_identity')}
+              />
+            </Space>
+          </Card>
+        </Col>
       </Row>
     </Space>
   );
 }
 
-function AssistantCard() {
+type AssistantMessage = {
+  id: string;
+  sender: 'ai' | 'user';
+  text: string;
+  timestamp?: string;
+  tokens?: number;
+  duration_ms?: number;
+  finish_reason?: string;
+  source?: string;
+  feedback?: 'up' | 'down';
+  feedback_submitted?: boolean;
+  debug?: any;
+};
+
+const ASSISTANT_STORAGE_KEY_PREFIX = 'netward_assistant_chat_';
+const ASSISTANT_GUEST_NAME_KEY = 'netward_assistant_guest_name';
+
+function AssistantPage() {
+  const { t } = useTranslation();
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <div className="page-title">
+        <Title level={2}>{t('assistant')}</Title>
+        <Paragraph type="secondary">{t('assistant_scope')}</Paragraph>
+      </div>
+      <AssistantCard />
+    </Space>
+  );
+}
+
+function AssistantCard({ compact = false }: { compact?: boolean }) {
   const { t } = useTranslation();
   const { user } = useAuth();
-  const [messages, setMessages] = useState<Array<{ sender: 'user' | 'assistant'; text: string }>>([
-    { sender: 'assistant', text: t('assistant_greeting') },
-  ]);
+  const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [guestName, setGuestName] = useState(() => localStorage.getItem(ASSISTANT_GUEST_NAME_KEY) || '');
+  const [nameModalOpen, setNameModalOpen] = useState(false);
+  const [tempName, setTempName] = useState(guestName);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [feedbackMessageId, setFeedbackMessageId] = useState<string | null>(null);
+  const [feedbackSuggestion, setFeedbackSuggestion] = useState('');
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const saved = loadAssistantMessages(user?.email);
+    if (saved.length) {
+      setMessages(saved);
+      return;
+    }
+    setMessages([{
+      id: createMessageId(),
+      sender: 'ai',
+      text: t('assistant_greeting'),
+      timestamp: new Date().toISOString(),
+    }]);
+  }, [t, user?.email]);
+
+  useEffect(() => {
+    if (messages.length) {
+      localStorage.setItem(assistantStorageKey(user?.email), JSON.stringify(messages));
+    }
+  }, [messages, user?.email]);
+
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [messages]);
 
   const send = async () => {
     const text = input.trim();
     if (!text) return;
-    setMessages((prev) => [...prev, { sender: 'user', text }]);
+    setMessages((prev) => [...prev, { id: createMessageId(), sender: 'user', text, timestamp: new Date().toISOString() }]);
     setInput('');
     setLoading(true);
     try {
-      const res = await axios.post('/api/assistant/chat', { email: user?.email, message: text });
-      setMessages((prev) => [...prev, { sender: 'assistant', text: res.data.reply || t('assistant_fallback') }]);
+      const res = await axios.post('/api/assistant/chat', {
+        email: user?.email,
+        message: text,
+        guest_name: !user ? guestName : undefined,
+      });
+      setMessages((prev) => [...prev, {
+        id: createMessageId(),
+        sender: 'ai',
+        text: res.data.reply || t('assistant_fallback'),
+        timestamp: res.data.timestamp || new Date().toISOString(),
+        tokens: res.data.total_tokens,
+        duration_ms: res.data.duration_ms,
+        finish_reason: res.data.finish_reason,
+        source: res.data.source,
+        debug: res.data,
+      }]);
     } catch {
-      setMessages((prev) => [...prev, { sender: 'assistant', text: t('assistant_fallback') }]);
+      setMessages((prev) => [...prev, { id: createMessageId(), sender: 'ai', text: t('assistant_fallback'), timestamp: new Date().toISOString() }]);
     } finally {
       setLoading(false);
     }
   };
 
-  return (
-    <Card className="soft-card" title={<Space><RobotOutlined />{t('assistant')}</Space>}>
-      <Space direction="vertical" style={{ width: '100%' }}>
-        <div className="assistant-thread">
-          {messages.map((msg, index) => (
-            <div key={index} className={`assistant-message ${msg.sender === 'user' ? 'from-user' : 'from-assistant'}`}>
-              <Text>{msg.text}</Text>
-            </div>
-          ))}
-        </div>
-        <Space.Compact style={{ width: '100%' }}>
-          <Input value={input} onChange={(event) => setInput(event.target.value)} onPressEnter={send} placeholder={t('assistant_placeholder')} />
-          <Button type="primary" icon={<SendOutlined />} loading={loading} onClick={send}>{t('send')}</Button>
-        </Space.Compact>
+  const saveGuestName = () => {
+    localStorage.setItem(ASSISTANT_GUEST_NAME_KEY, tempName);
+    setGuestName(tempName);
+    setNameModalOpen(false);
+  };
+
+  const submitFeedback = async (target: AssistantMessage, rating: 'up' | 'down', suggestion?: string) => {
+    try {
+      await axios.post('/api/assistant/feedback', {
+        email: user?.email,
+        ai_reply: target.text,
+        rating,
+        suggestion,
+      });
+      setMessages((prev) => prev.map((msg) => msg.id === target.id ? { ...msg, feedback: rating, feedback_submitted: true } : msg));
+      message.success(t('assistant_feedback_saved'));
+    } catch {
+      message.error(t('assistant_feedback_failed'));
+    }
+  };
+
+  const onFeedbackClick = (target: AssistantMessage, rating: 'up' | 'down') => {
+    if (target.feedback_submitted) return;
+    if (rating === 'up') {
+      submitFeedback(target, 'up');
+      return;
+    }
+    setFeedbackMessageId(target.id);
+    setFeedbackSuggestion('');
+    setFeedbackModalOpen(true);
+  };
+
+  const submitDownFeedback = async (withSuggestion: boolean) => {
+    const target = messages.find((msg) => msg.id === feedbackMessageId && msg.sender === 'ai');
+    if (!target) {
+      setFeedbackModalOpen(false);
+      return;
+    }
+    setSubmittingFeedback(true);
+    await submitFeedback(target, 'down', withSuggestion ? feedbackSuggestion.trim() || undefined : undefined);
+    setSubmittingFeedback(false);
+    setFeedbackModalOpen(false);
+    setFeedbackMessageId(null);
+    setFeedbackSuggestion('');
+  };
+
+  const cardTitle = (
+    <div className="assistant-title">
+      <Space>
+        <RobotOutlined />
+        <span>{t('assistant')}</span>
+        {!user && <Tag>{t('guest_view')}</Tag>}
       </Space>
+      {!user && (
+        <Button
+          type="text"
+          size="small"
+          icon={<EditOutlined />}
+          onClick={() => { setTempName(guestName); setNameModalOpen(true); }}
+        >
+          {guestName ? guestName : t('set_nickname')}
+        </Button>
+      )}
+    </div>
+  );
+
+  return (
+    <Card
+      className="soft-card assistant-card"
+      title={cardTitle}
+      style={{ height: compact ? 520 : '70vh' }}
+      styles={{ body: { height: compact ? 456 : 'calc(70vh - 58px)', display: 'flex', flexDirection: 'column', padding: 0, overflow: 'hidden' } }}
+    >
+      <div ref={listRef} className="assistant-list">
+        <List
+          itemLayout="horizontal"
+          dataSource={messages}
+          renderItem={(msg) => {
+            const timeStr = msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+            const speed = msg.tokens && msg.duration_ms ? (msg.tokens / (msg.duration_ms / 1000)).toFixed(1) : null;
+            const durationSec = msg.duration_ms ? (msg.duration_ms / 1000).toFixed(2) : null;
+            return (
+              <List.Item className={`assistant-list-item ${msg.sender === 'user' ? 'from-user' : 'from-ai'}`}>
+                <div className="assistant-message-row">
+                  <Avatar
+                    icon={msg.sender === 'ai' ? <RobotOutlined /> : <UserOutlined />}
+                    className={msg.sender === 'ai' ? 'assistant-avatar-ai' : 'assistant-avatar-user'}
+                  />
+                  <div className="assistant-message-stack">
+                    <div className="assistant-bubble">
+                      <MessageContent text={msg.text} />
+                    </div>
+                    <Space size={6} wrap className="assistant-meta">
+                      {msg.sender === 'ai' && msg.debug && (
+                        <Tooltip title={<pre style={{ margin: 0, fontSize: 11, maxHeight: 360, overflow: 'auto' }}>{JSON.stringify(msg.debug, null, 2)}</pre>} overlayStyle={{ maxWidth: 560 }}>
+                          <BulbOutlined />
+                        </Tooltip>
+                      )}
+                      <span>{timeStr}</span>
+                      {msg.sender === 'ai' && speed && <Tag bordered={false} icon={<DashboardOutlined />}>{speed} tok/sec</Tag>}
+                      {msg.sender === 'ai' && !!msg.tokens && <Tag bordered={false} icon={<FieldBinaryOutlined />}>{msg.tokens} tokens</Tag>}
+                      {msg.sender === 'ai' && durationSec && <Tag bordered={false} icon={<ClockCircleOutlined />}>{durationSec}s</Tag>}
+                      {msg.sender === 'ai' && msg.source && <Tag bordered={false}>{msg.source}</Tag>}
+                      {msg.sender === 'ai' && (
+                        <Space size={2}>
+                          <Button type={msg.feedback === 'up' ? 'primary' : 'text'} size="small" icon={<LikeOutlined />} disabled={msg.feedback_submitted} onClick={() => onFeedbackClick(msg, 'up')} />
+                          <Button type={msg.feedback === 'down' ? 'primary' : 'text'} danger={msg.feedback === 'down'} size="small" icon={<DislikeOutlined />} disabled={msg.feedback_submitted} onClick={() => onFeedbackClick(msg, 'down')} />
+                        </Space>
+                      )}
+                    </Space>
+                  </div>
+                </div>
+              </List.Item>
+            );
+          }}
+        />
+      </div>
+      <div className="assistant-input">
+        <Input.Search
+          placeholder={loading ? t('assistant_waiting') : t('assistant_placeholder')}
+          enterButton={<Button type="primary" icon={<SendOutlined />} loading={loading} />}
+          size="large"
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          onSearch={send}
+          disabled={loading}
+        />
+      </div>
+      <Modal title={t('set_nickname')} open={nameModalOpen} onOk={saveGuestName} onCancel={() => setNameModalOpen(false)} okText={t('save')} cancelText={t('cancel')}>
+        <Input value={tempName} onChange={(event) => setTempName(event.target.value)} onPressEnter={saveGuestName} autoFocus />
+        <Paragraph type="secondary" style={{ marginTop: 12 }}>{t('nickname_hint')}</Paragraph>
+      </Modal>
+      <Modal
+        title={t('assistant_feedback_title')}
+        open={feedbackModalOpen}
+        onCancel={() => submitDownFeedback(false)}
+        footer={[
+          <Button key="skip" disabled={submittingFeedback} onClick={() => submitDownFeedback(false)}>{t('skip_suggestion')}</Button>,
+          <Button key="submit" type="primary" loading={submittingFeedback} onClick={() => submitDownFeedback(true)}>{t('submit_feedback')}</Button>,
+        ]}
+      >
+        <Paragraph>{t('assistant_feedback_prompt')}</Paragraph>
+        <Input.TextArea rows={4} value={feedbackSuggestion} onChange={(event) => setFeedbackSuggestion(event.target.value)} placeholder={t('assistant_feedback_placeholder')} />
+      </Modal>
     </Card>
   );
+}
+
+function createMessageId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function assistantStorageKey(email?: string) {
+  return `${ASSISTANT_STORAGE_KEY_PREFIX}${email || 'guest'}`;
+}
+
+function loadAssistantMessages(email?: string): AssistantMessage[] {
+  try {
+    const raw = localStorage.getItem(assistantStorageKey(email));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as AssistantMessage[];
+    return parsed.map((msg) => ({ ...msg, id: msg.id || createMessageId() }));
+  } catch {
+    return [];
+  }
+}
+
+function MessageContent({ text }: { text: string }) {
+  const elements: React.ReactNode[] = [];
+  let listItems: React.ReactNode[] = [];
+  const flushList = () => {
+    if (!listItems.length) return;
+    elements.push(<ul key={`list-${elements.length}`} className="assistant-markdown-list">{listItems}</ul>);
+    listItems = [];
+  };
+
+  text.split('\n').forEach((line, index) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+      listItems.push(<li key={`li-${index}`}>{renderInlineMarkdown(trimmed.slice(2))}</li>);
+      return;
+    }
+    flushList();
+    if (!trimmed) {
+      elements.push(<div key={`br-${index}`} className="assistant-markdown-break" />);
+    } else {
+      elements.push(<div key={`line-${index}`}>{renderInlineMarkdown(line)}</div>);
+    }
+  });
+  flushList();
+  return <>{elements}</>;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, index) => {
+    if (part.startsWith('**') && part.endsWith('**')) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith('*') && part.endsWith('*')) return <em key={index}>{part.slice(1, -1)}</em>;
+    return <span key={index}>{part}</span>;
+  });
 }
 
 function InventoryView({ inventory, networkReport }: { inventory: Inventory; networkReport: NetworkReport }) {
@@ -869,13 +1276,66 @@ function RouterClientsView({ rows }: { rows: Array<Record<string, any>> }) {
 
 function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
   const { t } = useTranslation();
+  const [visibility, setVisibility] = useState('enabled');
+  const [hostFilter, setHostFilter] = useState<string[]>([]);
+  const [modeFilter, setModeFilter] = useState<string[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string[]>([]);
+  const [protoFilter, setProtoFilter] = useState<string[]>([]);
+  const [search, setSearch] = useState('');
+
+  const filteredRows = rows.filter((row) => {
+    if (visibility === 'enabled' && !isOpenVpnEnabled(row)) return false;
+    if (visibility === 'disabled' && isOpenVpnEnabled(row)) return false;
+    if (hostFilter.length && !hostFilter.includes(row.host_alias || '')) return false;
+    if (modeFilter.length && !modeFilter.includes(row.mode || 'unknown')) return false;
+    if (statusFilter.length && !statusFilter.includes(row.status || 'unknown')) return false;
+    if (protoFilter.length && !protoFilter.includes(row.proto || 'unknown')) return false;
+    if (search.trim()) {
+      const needle = search.trim().toLowerCase();
+      const haystack = [
+        row.host_alias,
+        row.config_path,
+        row.remote,
+        row.tunnel_network,
+        row.dev,
+        ...(row.routes || []),
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (!haystack.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  const hostOptions = optionsWithCounts(rows, (row) => row.host_alias || '');
+  const modeOptions = optionsWithCounts(rows, (row) => row.mode || 'unknown');
+  const statusOptions = optionsWithCounts(rows, (row) => row.status || 'unknown');
+  const protoOptions = optionsWithCounts(rows, (row) => row.proto || 'unknown');
+
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Card className="soft-card" title={t('filter_vpn')}>
+        <Space wrap>
+          <Select
+            value={visibility}
+            onChange={setVisibility}
+            options={[
+              { value: 'enabled', label: t('enabled_connections') },
+              { value: 'disabled', label: t('disabled_connections') },
+              { value: 'all', label: t('all_connections') },
+            ]}
+            style={{ width: 180 }}
+          />
+          <Select mode="multiple" placeholder={t('host_filter')} value={hostFilter} onChange={setHostFilter} options={hostOptions} style={{ minWidth: 220 }} />
+          <Select mode="multiple" placeholder={t('mode_filter')} value={modeFilter} onChange={setModeFilter} options={modeOptions} style={{ minWidth: 180 }} />
+          <Select mode="multiple" placeholder={t('status_filter')} value={statusFilter} onChange={setStatusFilter} options={statusOptions} style={{ minWidth: 180 }} />
+          <Select mode="multiple" placeholder={t('proto_filter')} value={protoFilter} onChange={setProtoFilter} options={protoOptions} style={{ minWidth: 180 }} />
+          <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('search_vpn')} style={{ width: 280 }} />
+        </Space>
+      </Card>
       <Card title={t('openvpn_connections')} className="soft-card table-card">
         <Table
           size="small"
           rowKey={(row) => `${row.host_alias}-${row.config_path}`}
-          dataSource={rows}
+          dataSource={filteredRows}
           expandable={{
             expandedRowRender: (row) => <pre className="config-preview compact-preview">{row.raw_config || '-'}</pre>,
           }}
@@ -894,7 +1354,7 @@ function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
           ]}
         />
       </Card>
-      {!rows.length && <Alert type="info" showIcon message={t('no_openvpn_data')} />}
+      {!filteredRows.length && <Alert type="info" showIcon message={t('no_openvpn_data')} />}
     </Space>
   );
 }
@@ -1681,6 +2141,38 @@ function displayClientSource(source: string, t: (key: string, options?: any) => 
   const key = `client_source_${source.replaceAll('-', '_')}`;
   const translated = t(key);
   return translated === key ? source : translated;
+}
+
+function reportStatusColor(status: string) {
+  if (status === 'closed' || status === 'handled') return 'green';
+  if (status === 'read') return 'blue';
+  return 'orange';
+}
+
+function displayReportStatus(status: string, t: (key: string, options?: any) => string) {
+  const key = `report_status_${status}`;
+  const translated = t(key);
+  return translated === key ? status : translated;
+}
+
+function isOpenVpnEnabled(row: Record<string, any>) {
+  const enabled = String(row.enabled ?? '').trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on', 'enabled'].includes(enabled)) return true;
+  if (['0', 'false', 'no', 'off', 'disabled'].includes(enabled)) return false;
+
+  const status = String(row.status ?? '').trim().toLowerCase();
+  return ['running', 'detected', 'active'].includes(status);
+}
+
+function optionsWithCounts(rows: Array<Record<string, any>>, getValue: (row: Record<string, any>) => string) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const value = getValue(row).trim() || 'unknown';
+    counts.set(value, (counts.get(value) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([value, count]) => ({ value, label: `${value} (${count})` }));
 }
 
 function tagOptions(rows: Array<Record<string, any>>, t: (key: string, options?: any) => string) {

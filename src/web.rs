@@ -1,3 +1,4 @@
+use crate::ai::AiClient;
 use crate::backup;
 use crate::config::{normalize_email, Config};
 use crate::db;
@@ -7,7 +8,7 @@ use crate::ssh_config::{render_ssh_config, validate_inventory};
 use crate::ssh_import;
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post, put},
@@ -33,6 +34,7 @@ struct AppState {
     repo: PathBuf,
     pool: SqlitePool,
     config: Config,
+    ai_client: AiClient,
     probe_jobs: Arc<RwLock<BTreeMap<String, ProbeJob>>>,
     import_jobs: Arc<RwLock<BTreeMap<String, ImportJob>>>,
 }
@@ -118,9 +120,26 @@ struct ProblemReportRequest {
 }
 
 #[derive(Deserialize)]
+struct UpdateProblemReportRequest {
+    status: Option<String>,
+    admin_reply: Option<String>,
+    mark_read: Option<bool>,
+    mark_handled: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct AssistantChatRequest {
     email: Option<String>,
     message: String,
+    guest_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssistantFeedbackRequest {
+    email: Option<String>,
+    ai_reply: String,
+    rating: String,
+    suggestion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -373,14 +392,18 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
     let state = AppState {
         repo,
         pool,
+        ai_client: AiClient::new(&config),
         config,
         probe_jobs: Arc::new(RwLock::new(BTreeMap::new())),
         import_jobs: Arc::new(RwLock::new(BTreeMap::new())),
     };
     let app = Router::new()
         .route("/api/about", get(about))
+        .route("/api/problem-reports", get(problem_reports))
         .route("/api/problem-reports", post(post_problem_report))
+        .route("/api/problem-reports/:id", put(update_problem_report))
         .route("/api/assistant/chat", post(post_assistant_chat))
+        .route("/api/assistant/feedback", post(post_assistant_feedback))
         .route("/api/me", get(get_me))
         .route("/api/auth/magic-link", post(post_magic_link))
         .route("/api/auth/verify", post(post_verify))
@@ -572,6 +595,83 @@ async fn post_problem_report(
     }
 }
 
+async fn problem_reports(
+    State(state): State<AppState>,
+    Query(query): Query<AuthQuery>,
+) -> impl IntoResponse {
+    let Some(user) = authenticated_user(&state, query.email).await else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    let sql = if user.role == "admin" {
+        "SELECT id, owner_email, category, subject, details, status, read_at, handled_at, admin_reply, created_at
+         FROM user_problem_reports ORDER BY created_at DESC LIMIT 200"
+    } else {
+        "SELECT id, owner_email, category, subject, details, status, read_at, handled_at, admin_reply, created_at
+         FROM user_problem_reports WHERE owner_email = ? ORDER BY created_at DESC LIMIT 200"
+    };
+    let mut query_builder = sqlx::query(sql);
+    if user.role != "admin" {
+        query_builder = query_builder.bind(&user.email);
+    }
+    match query_builder.fetch_all(&state.pool).await {
+        Ok(rows) => Json(serde_json::json!({
+            "reports": rows.into_iter().map(|row| serde_json::json!({
+                "id": row.get::<String, _>("id"),
+                "owner_email": row.get::<Option<String>, _>("owner_email"),
+                "category": row.get::<String, _>("category"),
+                "subject": row.get::<String, _>("subject"),
+                "details": row.get::<String, _>("details"),
+                "status": row.get::<String, _>("status"),
+                "read_at": row.get::<Option<String>, _>("read_at"),
+                "handled_at": row.get::<Option<String>, _>("handled_at"),
+                "admin_reply": row.get::<Option<String>, _>("admin_reply"),
+                "created_at": row.get::<String, _>("created_at"),
+            })).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    }
+}
+
+async fn update_problem_report(
+    State(state): State<AppState>,
+    Query(query): Query<AuthQuery>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<UpdateProblemReportRequest>,
+) -> impl IntoResponse {
+    let Some(user) = authenticated_user(&state, query.email).await else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    if user.role != "admin" {
+        return error(StatusCode::FORBIDDEN, anyhow!("admin role required"));
+    }
+    let status = payload.status.unwrap_or_else(|| "open".to_string());
+    if !matches!(status.as_str(), "open" | "read" | "handled" | "closed") {
+        return error(StatusCode::BAD_REQUEST, anyhow!("unsupported report status"));
+    }
+    let mark_read = payload.mark_read.unwrap_or(matches!(status.as_str(), "read" | "handled" | "closed"));
+    let mark_handled = payload.mark_handled.unwrap_or(matches!(status.as_str(), "handled" | "closed"));
+    match sqlx::query(
+        "UPDATE user_problem_reports
+         SET status = ?,
+             admin_reply = COALESCE(?, admin_reply),
+             read_at = CASE WHEN ? THEN COALESCE(read_at, CURRENT_TIMESTAMP) ELSE read_at END,
+             handled_at = CASE WHEN ? THEN COALESCE(handled_at, CURRENT_TIMESTAMP) ELSE handled_at END
+         WHERE id = ?",
+    )
+    .bind(status)
+    .bind(payload.admin_reply.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()))
+    .bind(mark_read)
+    .bind(mark_handled)
+    .bind(id)
+    .execute(&state.pool)
+    .await
+    {
+        Ok(_) => Json(serde_json::json!({ "status": "success" })).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    }
+}
+
 async fn post_assistant_chat(
     State(state): State<AppState>,
     Json(payload): Json<AssistantChatRequest>,
@@ -584,7 +684,13 @@ async fn post_assistant_chat(
     if message.is_empty() {
         return error(StatusCode::BAD_REQUEST, anyhow!("message is required"));
     }
-    let reply = assistant_reply(&state, email.as_deref(), message).await;
+    let response = assistant_reply(
+        &state,
+        email.as_deref(),
+        payload.guest_name.as_deref(),
+        message,
+    )
+    .await;
     let _ = sqlx::query(
         "INSERT INTO assistant_chat_logs (id, owner_email, user_message, assistant_reply)
          VALUES (?, ?, ?, ?)",
@@ -592,15 +698,62 @@ async fn post_assistant_chat(
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(&email)
     .bind(message)
-    .bind(&reply)
+    .bind(&response.reply)
     .execute(&state.pool)
     .await;
     Json(serde_json::json!({
-        "reply": reply,
+        "reply": response.reply,
+        "total_tokens": response.total_tokens,
+        "duration_ms": response.duration_ms,
+        "finish_reason": response.finish_reason,
+        "source": response.source,
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "assistant": "Netward Assistant"
     }))
     .into_response()
+}
+
+async fn post_assistant_feedback(
+    State(state): State<AppState>,
+    Json(payload): Json<AssistantFeedbackRequest>,
+) -> impl IntoResponse {
+    let email = payload
+        .email
+        .map(normalize_email)
+        .filter(|value| !value.is_empty());
+    if !matches!(payload.rating.as_str(), "up" | "down") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("rating must be up or down"),
+        );
+    }
+    let subject = format!("Assistant feedback: {}", payload.rating);
+    let details = match payload
+        .suggestion
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(suggestion) => format!(
+            "AI reply:\n{}\n\nSuggestion:\n{}",
+            payload.ai_reply,
+            suggestion.trim()
+        ),
+        None => format!("AI reply:\n{}", payload.ai_reply),
+    };
+    match sqlx::query(
+        "INSERT INTO user_problem_reports (id, owner_email, category, subject, details)
+         VALUES (?, ?, 'assistant-feedback', ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(email)
+    .bind(subject)
+    .bind(details)
+    .execute(&state.pool)
+    .await
+    {
+        Ok(_) => Json(serde_json::json!({ "status": "success" })).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    }
 }
 
 async fn get_inventory(
@@ -1036,6 +1189,16 @@ async fn update_user_setting(
     let Some(user) = authenticated_user(&state, query.email).await else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
+    if payload.key == "preferred_language" {
+        if !matches!(payload.value.as_str(), "en" | "zh-TW") {
+            return error(StatusCode::BAD_REQUEST, anyhow!("unsupported language"));
+        }
+        if let Err(err) =
+            db::update_user_preferred_language(&state.pool, &user.email, &payload.value).await
+        {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+    }
     match db::update_user_setting(&state.pool, &user.email, &payload.key, &payload.value).await {
         Ok(()) => Json(serde_json::json!({ "status": "success" })).into_response(),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1654,30 +1817,104 @@ async fn user_count(pool: &SqlitePool) -> Result<i64> {
         .max(0))
 }
 
-async fn assistant_reply(state: &AppState, email: Option<&str>, message: &str) -> String {
-    let lower = message.to_ascii_lowercase();
+struct AssistantResponse {
+    reply: String,
+    total_tokens: u32,
+    duration_ms: u64,
+    finish_reason: Option<String>,
+    source: &'static str,
+}
+
+async fn assistant_reply(
+    state: &AppState,
+    email: Option<&str>,
+    guest_name: Option<&str>,
+    message: &str,
+) -> AssistantResponse {
+    let context = assistant_context(state, email).await;
+    if state.ai_client.enabled() {
+        let system_prompt = r#"You are Netward Assistant, a product assistant for Netward Manager.
+Scope: SSH inventory, OpenWrt/router discovery, network topology, VPN/OpenVPN visibility, SSH key and authorized_keys audit, config backup/restore, validation issues, and troubleshooting this system.
+Answer in the user's language. Be concise, practical, and operational. If the user asks for unrelated coding or general questions, briefly redirect to Netward tasks.
+Never invent private inventory facts beyond the provided context.
+FAQ:
+- missing_identity: An SSH Host references an IdentityFile/key that is not in this user's managed identity inventory. Common causes are importing ~/.ssh/config without the matching key, a stale duplicate host, or an alias/name such as "win-amd" being used where Netward expects an imported key path/name. Recommended actions: import the missing key, correct IdentityFile, generate a user key in Settings, or merge/archive stale duplicates."#;
+        let guest = guest_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("guest");
+        let user_prompt = format!(
+            "User: {}\nDisplay name for guest, if any: {}\n\nCurrent Netward context:\n{}\n\nQuestion:\n{}",
+            email.unwrap_or("guest"),
+            guest,
+            context,
+            message
+        );
+        match state.ai_client.chat(system_prompt, &user_prompt).await {
+            Ok(result) => {
+                return AssistantResponse {
+                    reply: result.content,
+                    total_tokens: result.total_tokens,
+                    duration_ms: result.duration_ms,
+                    finish_reason: result.finish_reason,
+                    source: "ai_model",
+                };
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "AI assistant backend failed, falling back to deterministic guidance: {err:#}"
+                );
+            }
+        }
+    }
+
+    AssistantResponse {
+        reply: deterministic_assistant_reply(email, message, &context),
+        total_tokens: 0,
+        duration_ms: 0,
+        finish_reason: Some("fallback".to_string()),
+        source: "fallback",
+    }
+}
+
+async fn assistant_context(state: &AppState, email: Option<&str>) -> String {
     let user_label = email.unwrap_or("guest");
-    let summary = if let Some(email) = email {
+    if let Some(email) = email {
         match load_user_inventory(state, email, false).await {
             Ok(inventory) => {
                 let validation = validate_inventory(&inventory);
                 format!(
-                    "I can see {} SSH hosts, {} routers, {} identities, and {} validation issue(s) for {}.",
+                    "{} has {} SSH hosts, {} routers, {} identities, {} VPN profiles, and {} validation issue(s).",
+                    user_label,
                     inventory.hosts.len(),
                     inventory.routers.len(),
                     inventory.identities.len(),
-                    validation.issues.len(),
-                    user_label
+                    inventory.vpn_profiles.len(),
+                    validation.issues.len()
                 )
             }
-            Err(_) => "I cannot load your private inventory yet.".to_string(),
+            Err(_) => "Private inventory is not loaded yet.".to_string(),
         }
+    } else {
+        "Guest mode: only aggregate/project-level guidance is available; private inventory details are hidden.".to_string()
+    }
+}
+
+fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    let summary = if email.is_some() {
+        context.to_string()
     } else {
         "You are in guest mode, so I can only discuss aggregate/project-level capabilities."
             .to_string()
     };
 
-    let guidance = if lower.contains("openwrt")
+    let guidance = if lower.contains("missing_identity")
+        || (lower.contains("missing") && lower.contains("identity"))
+        || lower.contains("缺少")
+        || lower.contains("身分")
+    {
+        "FAQ - missing_identity: an SSH Host entry references an IdentityFile/key name that is not present in the managed identity inventory. This usually happens when an imported ~/.ssh/config has IdentityFile win-amd, but the matching public/private key was not imported for that same user/source. Fix it by importing the missing key, correcting the host IdentityFile value, generating a user key in Settings, or merging/archive stale duplicate hosts after verification."
+    } else if lower.contains("openwrt")
         || lower.contains("router")
         || lower.contains("路由")
     {
@@ -2133,7 +2370,13 @@ async fn load_network_inventory(
 async fn load_config_backups(pool: &SqlitePool, owner_email: &str) -> Result<ConfigBackupResponse> {
     let current_path = default_ssh_config_path();
     let current = if tokio::fs::try_exists(&current_path).await.unwrap_or(false) {
-        store_local_config_document(pool, owner_email, &current_path, "current").await?
+        let analysis = analyze_local_config_file(&current_path, "current").await?;
+        if let Err(err) =
+            store_local_config_document(pool, owner_email, &current_path, "current").await
+        {
+            tracing::warn!("failed to persist current ssh config analysis: {err:#}");
+        }
+        analysis
     } else {
         None
     };
@@ -2144,9 +2387,7 @@ async fn load_config_backups(pool: &SqlitePool, owner_email: &str) -> Result<Con
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
                 if is_allowed_ssh_config_backup(&path) {
-                    if let Ok(Some(analysis)) =
-                        store_local_config_document(pool, owner_email, &path, "backup").await
-                    {
+                    if let Ok(Some(analysis)) = analyze_local_config_file(&path, "backup").await {
                         backups.push(analysis);
                     }
                 }
@@ -2194,13 +2435,29 @@ async fn backup_current_ssh_config(
     label: &str,
 ) -> Result<Option<SshConfigAnalysis>> {
     let target = default_ssh_config_path();
-    if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        return Ok(None);
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
     }
-    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        tokio::fs::write(
+            &target,
+            "# Netward Manager baseline: no previous ~/.ssh/config existed when backup was requested.\n",
+        )
+        .await?;
+    }
+    let now = chrono::Utc::now();
+    let stamp = format!(
+        "{}{:09}",
+        now.format("%Y%m%d%H%M%S"),
+        now.timestamp_subsec_nanos()
+    );
     let backup = target.with_file_name(format!("config-{stamp}"));
     tokio::fs::copy(&target, &backup).await?;
-    store_local_config_document(pool, owner_email, &backup, label).await
+    let analysis = analyze_local_config_file(&backup, label).await?;
+    if let Err(err) = store_local_config_document(pool, owner_email, &backup, label).await {
+        tracing::warn!("backup file was created but analysis persistence failed: {err:#}");
+    }
+    Ok(analysis)
 }
 
 async fn store_local_config_document(
@@ -2227,6 +2484,24 @@ async fn store_local_config_document(
     )
     .await
     .map(Some)
+}
+
+async fn analyze_local_config_file(path: &Path, label: &str) -> Result<Option<SshConfigAnalysis>> {
+    let content = match tokio::fs::read_to_string(path).await {
+        Ok(content) => content,
+        Err(_) => return Ok(None),
+    };
+    let path_text = path.to_string_lossy().to_string();
+    let (host_count, issues) = analyze_ssh_config_text(&content);
+    Ok(Some(SshConfigAnalysis {
+        id: path_text.clone(),
+        path: path_text,
+        source_label: label.to_string(),
+        source_host: None,
+        captured_at: None,
+        host_count,
+        issues,
+    }))
 }
 
 async fn store_ssh_config_document(
@@ -2338,7 +2613,10 @@ fn is_allowed_ssh_config_backup(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
     };
-    file_name.starts_with("config-") && path.parent() == default_ssh_config_path().parent()
+    let suffix = file_name.strip_prefix("config-").unwrap_or_default();
+    !suffix.is_empty()
+        && suffix.chars().all(|ch| ch.is_ascii_digit())
+        && path.parent() == default_ssh_config_path().parent()
 }
 
 fn identity_name_from_path(path: &str) -> String {

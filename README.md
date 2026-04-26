@@ -1,77 +1,77 @@
 # Netward Manager / 網境管家
 
-Netward Manager is a local-first inventory and configuration tool for OpenWrt routers, VPN profiles, SSH hosts, SSH identities, and trust relationships.
+Netward Manager is a local-first network operations inventory for SSH Hosts, OpenWrt routers, VPN links, SSH keys, `authorized_keys` trust, and managed SSH config generation.
 
-The current implementation focuses on the MVP from `REQUIREMENTS.md`:
+It is designed for teams that have SSH hosts spread across many routers, accounts, ports, and private networks, and need one place to import, inspect, merge, audit, and safely regenerate `~/.ssh/config`.
 
-- YAML-based inventory in `inventory/netward.yaml`
-- SSH host and identity metadata
-- duplicate alias and missing reference validation
-- generated `.ssh/config` preview
-- diff and safe local apply with backup
-- optional web UI backed by the same inventory model
+## Current Capabilities
+
+- Passwordless email magic-link login with guest, user, and admin roles.
+- Per-user isolated inventory and settings.
+- SQLite primary database with optional PostgreSQL backup mirroring.
+- SSH config import from the local machine, an initial host, and reachable SSH Hosts.
+- SSH Host merge/archive tooling, duplicate detection, subnet filters, and probe progress.
+- OpenWrt detection with router inventory, DHCP/ARP/neighbor client collection, interface and route discovery.
+- Network topology grouping by subnet, default gateway IP, and default gateway MAC.
+- OpenVPN server/client discovery on routers.
+- SSH key inventory with usage counts, trust counts, source host tracking, and key archive support.
+- `~/.ssh/config` preview, backup, restore, validation, and guarded replacement.
+- About page with Netward Assistant and local problem report collection.
+- Docker image build support through GitHub Actions.
 
 ## Quick Start
 
 ```bash
 cp .env.example .env
 cargo run -- init
+cd frontend
+npm install
+npm run build
+cd ..
+cargo run -- server --bind 127.0.0.1:4173
+```
+
+Open:
+
+```text
+http://127.0.0.1:4173
+```
+
+For local development with Vite:
+
+```bash
+cargo run -- server --bind 127.0.0.1:4173
+cd frontend
+npm run dev
+```
+
+## Documentation
+
+- [Setup and Configuration](docs/SETUP.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [SSH Config Backup, Restore, and Replacement](docs/SSH-CONFIG.md)
+- [Inventory, Probe Login, OpenWrt, and VPN Discovery](docs/INVENTORY-PROBING.md)
+- [Docker Image](docs/DOCKER.md)
+- [GitHub Actions Workflow](docs/GITHUB-ACTIONS.md)
+
+## CLI Basics
+
+```bash
 cargo run -- inventory
 cargo run -- ssh validate
 cargo run -- ssh preview
 cargo run -- diff
-```
-
-To write the generated config:
-
-```bash
 cargo run -- apply --target ~/.ssh/config.d/netward.generated
 ```
 
 Use `--dry-run` or omit `--yes` to review before writing. Existing target files are backed up before replacement.
 
-## Web UI
+## Data Safety
 
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
-cargo run -- server
-```
+Runtime state is stored in local SQLite by default. Private keys are not copied into generated SSH config. OpenVPN config collection redacts common secret-bearing fields before storing raw config previews.
 
-Then open `http://127.0.0.1:4173`.
+When replacing `~/.ssh/config`, Netward first creates a timestamped backup named `~/.ssh/config-<timestamp>`.
 
-Guests can only see aggregate statistics. Login is passwordless: enter an email address and Netward will send a magic link if SMTP is configured, or log the link on the server during local development. `ADMIN_EMAIL` receives the admin role; other authenticated users receive the user role.
+## License
 
-Netward stores runtime data in local SQLite by default. Set `POSTGRES_BACKUP_URL` to enable periodic PostgreSQL backup mirroring.
-
-## Account Isolation
-
-Authenticated users have isolated inventory and settings namespaces. Imported SSH config entries and public keys are tagged with:
-
-- login owner email
-- source machine label
-- source host
-- source account
-- source SSH port
-
-This prevents config or keys downloaded from different machines, accounts, or ports from overwriting one another.
-
-## Initial SSH Import
-
-Configure `.env` with `NETWARD_INITIAL_SSH_*` variables to import an initial host's `~/.ssh/config` and public keys. Leave `NETWARD_INITIAL_SSH_HOST` empty to import from the local machine, or set host/user/port/identity file to import through SSH.
-
-For frontend development:
-
-```bash
-cargo run -- server
-cd frontend
-npm run dev
-```
-
-The Vite dev server proxies `/api` to the Rust server.
-
-## Inventory
-
-The default inventory file is `inventory/netward.yaml`. It is designed to be human-readable, diff-friendly, and safe for Git. Private SSH keys, VPN private keys, passwords, and other secrets should be referenced through external secret locations rather than stored directly in the file.
+UNLICENSED unless a repository owner adds a license file.

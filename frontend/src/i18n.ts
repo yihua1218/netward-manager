@@ -11,6 +11,7 @@ const en = {
     validation: 'Validation',
     ssh_config: 'SSH Config',
     language: 'Language',
+    language_update_failed: 'Failed to save language preference.',
     login: 'Login',
     logout: 'Logout',
     networks: 'Networks',
@@ -33,6 +34,16 @@ const en = {
     client_source_arp: 'ARP table',
     mode: 'Mode',
     enabled: 'Enabled',
+    enabled_connections: 'Enabled Connections',
+    disabled_connections: 'Disabled Connections',
+    all_connections: 'All Connections',
+    filter_vpn: 'Filter VPN',
+    vpn_visibility: 'Visibility',
+    status_filter: 'Status',
+    mode_filter: 'Mode',
+    proto_filter: 'Protocol',
+    host_filter: 'Host',
+    search_vpn: 'Search path, remote, tunnel, or route',
     config_path: 'Config Path',
     proto: 'Protocol',
     remote: 'Remote',
@@ -200,7 +211,17 @@ const en = {
     assistant_scope: 'Helps with Netward operations, validation, troubleshooting, and next-step guidance.',
     assistant_greeting: 'Hi, I am Netward Assistant. Ask me about SSH inventory, OpenWrt probing, VPNs, key audit, config backups, or validation issues.',
     assistant_placeholder: 'Ask how to handle a Netward task...',
+    assistant_waiting: 'Waiting for response...',
     assistant_fallback: 'Sorry, I could not answer right now. Please try again.',
+    assistant_feedback_saved: 'Thanks, feedback saved.',
+    assistant_feedback_failed: 'Feedback failed. Please try again.',
+    assistant_feedback_title: 'Was this reply off?',
+    assistant_feedback_prompt: 'Tell me what would make the answer more useful.',
+    assistant_feedback_placeholder: 'For example: shorter, more concrete steps, include validation risks...',
+    submit_feedback: 'Submit Feedback',
+    skip_suggestion: 'Skip Suggestion',
+    set_nickname: 'Set Nickname',
+    nickname_hint: 'This is stored in your browser so the assistant can address you by name.',
     send: 'Send',
     report_problem: 'Report a Problem',
     report_bug: 'Bug',
@@ -226,6 +247,7 @@ const zhTW = {
     validation: '檢查',
     ssh_config: 'SSH 設定',
     language: '語言',
+    language_update_failed: '語言偏好儲存失敗。',
     login: '登入',
     logout: '登出',
     networks: '網路',
@@ -248,6 +270,16 @@ const zhTW = {
     client_source_arp: 'ARP 表',
     mode: '模式',
     enabled: '啟用',
+    enabled_connections: '已啟用連線',
+    disabled_connections: '未啟用連線',
+    all_connections: '全部連線',
+    filter_vpn: '過濾 VPN',
+    vpn_visibility: '顯示範圍',
+    status_filter: '狀態',
+    mode_filter: '模式',
+    proto_filter: '通訊協定',
+    host_filter: '主機',
+    search_vpn: '搜尋路徑、遠端、通道或路由',
     config_path: '設定路徑',
     proto: '協定',
     remote: '遠端',
@@ -415,7 +447,17 @@ const zhTW = {
     assistant_scope: '協助 Netward 操作、檢查、故障排除與下一步建議。',
     assistant_greeting: '你好，我是 Netward 助理。你可以問我 SSH Inventory、OpenWrt Probe、VPN、金鑰稽核、config 備份或檢查問題。',
     assistant_placeholder: '詢問要如何處理 Netward 任務...',
+    assistant_waiting: '等待回覆中...',
     assistant_fallback: '抱歉，我現在無法回答，請稍後再試。',
+    assistant_feedback_saved: '謝謝，回饋已儲存。',
+    assistant_feedback_failed: '回饋送出失敗，請稍後再試。',
+    assistant_feedback_title: '這則回覆不理想嗎？',
+    assistant_feedback_prompt: '可以補充你期待的回答方向，讓助理下次更貼近需求。',
+    assistant_feedback_placeholder: '例如：希望更精簡、步驟更明確、補上檢查風險...',
+    submit_feedback: '送出回饋',
+    skip_suggestion: '略過建議',
+    set_nickname: '設定暱稱',
+    nickname_hint: '暱稱只會存在你的瀏覽器裡，方便助理稱呼你。',
     send: '送出',
     report_problem: '回報問題',
     report_bug: 'Bug',
@@ -431,9 +473,29 @@ const zhTW = {
   },
 };
 
+const SUPPORTED_LANGUAGES = ['en', 'zh-TW'];
+
+const detectInitialLanguage = (): string => {
+  const saved = localStorage.getItem('i18n_lang');
+  if (saved && SUPPORTED_LANGUAGES.includes(saved)) return saved;
+
+  const legacySaved = localStorage.getItem('netward_lang');
+  if (legacySaved && SUPPORTED_LANGUAGES.includes(legacySaved)) {
+    localStorage.setItem('i18n_lang', legacySaved);
+    localStorage.removeItem('netward_lang');
+    return legacySaved;
+  }
+
+  const browserLang = navigator.language || (navigator as Navigator & { userLanguage?: string }).userLanguage || '';
+  if (browserLang.startsWith('zh')) return 'zh-TW';
+  if (SUPPORTED_LANGUAGES.includes(browserLang)) return browserLang;
+
+  return 'en';
+};
+
 i18n.use(initReactI18next).init({
   resources: { en, 'zh-TW': zhTW },
-  lng: localStorage.getItem('netward_lang') || 'zh-TW',
+  lng: detectInitialLanguage(),
   fallbackLng: 'en',
   interpolation: { escapeValue: false },
 });

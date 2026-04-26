@@ -1,3 +1,4 @@
+mod ai;
 mod backup;
 mod config;
 mod db;

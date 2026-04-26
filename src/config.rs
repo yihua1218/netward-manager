@@ -21,6 +21,10 @@ pub struct Config {
     pub initial_ssh_identity_file: Option<String>,
     pub initial_ssh_config_paths: Vec<String>,
     pub initial_ssh_key_dir: String,
+    pub ai_enabled: bool,
+    pub ai_api_base_url: String,
+    pub ai_api_key: Option<String>,
+    pub ai_model_name: String,
 }
 
 impl Config {
@@ -85,6 +89,18 @@ impl Config {
                 .collect(),
             initial_ssh_key_dir: std::env::var("NETWARD_INITIAL_SSH_KEY_DIR")
                 .unwrap_or_else(|_| "~/.ssh".to_string()),
+            ai_enabled: bool_env("NETWARD_AI_ENABLED", false)
+                || std::env::var("AI_API_BASE_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .is_some(),
+            ai_api_base_url: std::env::var("AI_API_BASE_URL")
+                .unwrap_or_else(|_| "http://localhost:1234/v1".to_string()),
+            ai_api_key: std::env::var("AI_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            ai_model_name: std::env::var("AI_MODEL_NAME")
+                .unwrap_or_else(|_| "local-model".to_string()),
         }
     }
 }

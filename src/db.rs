@@ -94,11 +94,21 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
             subject TEXT NOT NULL,
             details TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'open',
+            read_at TEXT,
+            handled_at TEXT,
+            admin_reply TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );",
     )
     .execute(pool)
     .await?;
+    for alter in [
+        "ALTER TABLE user_problem_reports ADD COLUMN read_at TEXT",
+        "ALTER TABLE user_problem_reports ADD COLUMN handled_at TEXT",
+        "ALTER TABLE user_problem_reports ADD COLUMN admin_reply TEXT",
+    ] {
+        let _ = sqlx::query(alter).execute(pool).await;
+    }
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS assistant_chat_logs (
@@ -506,6 +516,21 @@ pub async fn update_user_setting(
     .bind(owner_email)
     .bind(key)
     .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_user_preferred_language(
+    pool: &SqlitePool,
+    owner_email: &str,
+    preferred_language: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET preferred_language = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?",
+    )
+    .bind(preferred_language)
+    .bind(owner_email)
     .execute(pool)
     .await?;
     Ok(())
