@@ -1,4 +1,8 @@
+mod backup;
+mod config;
+mod db;
 mod inventory;
+mod models;
 mod ssh_config;
 mod web;
 
@@ -71,6 +75,7 @@ enum ConfigCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();

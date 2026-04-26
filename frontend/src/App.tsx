@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Badge,
@@ -6,6 +6,7 @@ import {
   Card,
   Col,
   ConfigProvider,
+  Input,
   Layout,
   Menu,
   Row,
@@ -26,21 +27,20 @@ import {
   DashboardOutlined,
   KeyOutlined,
   LockOutlined,
+  LoginOutlined,
+  LogoutOutlined,
   PartitionOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  SettingOutlined,
 } from '@ant-design/icons';
 import axios from 'axios';
+import { useAuth } from './AuthContext';
 
 const { Header, Content, Footer } = Layout;
 const { Title, Paragraph, Text } = Typography;
 
-type ValidationIssue = {
-  severity: string;
-  code: string;
-  message: string;
-};
-
+type ValidationIssue = { severity: string; code: string; message: string };
 type Inventory = {
   networks: Array<{ name: string; description?: string; tags?: string[] }>;
   routers: Array<Record<string, any>>;
@@ -49,7 +49,6 @@ type Inventory = {
   vpn_profiles: Array<Record<string, any>>;
   trust_relationships: Array<Record<string, any>>;
 };
-
 type Summary = {
   networks: number;
   routers: number;
@@ -58,6 +57,15 @@ type Summary = {
   vpn_profiles: number;
   trust_relationships: number;
   validation: { issues: ValidationIssue[] };
+};
+type Settings = {
+  settings: Array<{ key: string; value: string; updated_at: string }>;
+  backup_runs: Array<{ id: number; status: string; message?: string; started_at: string; finished_at?: string }>;
+  database_url: string;
+  postgres_backup_configured: boolean;
+  postgres_backup_interval_seconds: number;
+  smtp_configured: boolean;
+  admin_email?: string;
 };
 
 const emptyInventory: Inventory = {
@@ -70,34 +78,51 @@ const emptyInventory: Inventory = {
 };
 
 const App: React.FC = () => {
+  const { user, loading: authLoading, requestMagicLink, verifyToken, logout, authParams } = useAuth();
   const [active, setActive] = useState('dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const [config, setConfig] = useState('');
   const [diff, setDiff] = useState('');
+  const [loginEmail, setLoginEmail] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loginSending, setLoginSending] = useState(false);
   const [error, setError] = useState('');
+  const verificationStarted = useRef(false);
 
   const load = async () => {
     setLoading(true);
     setError('');
     try {
-      const [inventoryRes, summaryRes, previewRes, diffRes] = await Promise.all([
-        axios.get('/api/inventory'),
-        axios.get('/api/summary'),
-        axios.get('/api/config/preview'),
-        axios.get('/api/config/diff'),
+      const summaryRes = await axios.get('/api/summary');
+      setSummary(summaryRes.data);
+
+      if (!user) {
+        setInventory(emptyInventory);
+        setConfig('');
+        setDiff('');
+        setSettings(null);
+        return;
+      }
+
+      const [inventoryRes, previewRes, diffRes] = await Promise.all([
+        axios.get('/api/inventory', { params: authParams() }),
+        axios.get('/api/config/preview', { params: authParams() }),
+        axios.get('/api/config/diff', { params: authParams() }),
       ]);
       setInventory(inventoryRes.data);
-      setSummary(summaryRes.data);
       setConfig(previewRes.data.config || '');
       setDiff(diffRes.data.diff || '');
+
+      if (user.role === 'admin') {
+        const settingsRes = await axios.get('/api/settings', { params: authParams() });
+        setSettings(settingsRes.data);
+      } else {
+        setSettings(null);
+      }
     } catch (err: any) {
-      setInventory(emptyInventory);
-      setSummary(null);
-      setConfig('');
-      setDiff('');
-      setError(err?.response?.data?.error || 'Inventory not initialized.');
+      setError(err?.response?.data?.error || 'Unable to load Netward data.');
     } finally {
       setLoading(false);
     }
@@ -105,8 +130,25 @@ const App: React.FC = () => {
 
   useEffect(() => {
     document.title = 'Netward Manager | 網境管家';
-    load();
   }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token');
+    if (window.location.pathname === '/login' && token && !verificationStarted.current) {
+      verificationStarted.current = true;
+      verifyToken(token)
+        .then(() => {
+          window.history.replaceState({}, '', '/');
+          message.success('Successfully logged in.');
+        })
+        .catch(() => message.error('Invalid or expired login link.'));
+    }
+  }, [verifyToken]);
+
+  useEffect(() => {
+    if (!authLoading) load();
+  }, [authLoading, user?.email, user?.role]);
 
   const initInventory = async () => {
     try {
@@ -115,6 +157,23 @@ const App: React.FC = () => {
       load();
     } catch {
       message.error('Failed to initialize inventory.');
+    }
+  };
+
+  const handleLogin = async () => {
+    if (!loginEmail.trim()) return;
+    setLoginSending(true);
+    try {
+      const res = await requestMagicLink(loginEmail);
+      if (res?.status === 'ok_debug') {
+        message.info('Magic link logged by server.');
+      } else {
+        message.success('Magic link sent.');
+      }
+    } catch {
+      message.error('Failed to request login link.');
+    } finally {
+      setLoginSending(false);
     }
   };
 
@@ -133,6 +192,16 @@ const App: React.FC = () => {
     ],
     [summary],
   );
+
+  const menuItems = [
+    { key: 'dashboard', icon: <DashboardOutlined />, label: 'Dashboard' },
+    ...(user ? [
+      { key: 'inventory', icon: <PartitionOutlined />, label: 'Inventory' },
+      { key: 'config', icon: <CodeOutlined />, label: 'SSH Config' },
+      { key: 'validation', icon: <CheckCircleOutlined />, label: 'Validation' },
+    ] : []),
+    ...(user?.role === 'admin' ? [{ key: 'settings', icon: <SettingOutlined />, label: 'Settings' }] : []),
+  ];
 
   return (
     <ConfigProvider
@@ -161,13 +230,27 @@ const App: React.FC = () => {
             selectedKeys={[active]}
             onClick={(item) => setActive(item.key)}
             style={{ flex: 1, minWidth: 0, borderBottom: 0, background: 'transparent' }}
-            items={[
-              { key: 'dashboard', icon: <DashboardOutlined />, label: 'Dashboard' },
-              { key: 'inventory', icon: <PartitionOutlined />, label: 'Inventory' },
-              { key: 'config', icon: <CodeOutlined />, label: 'SSH Config' },
-              { key: 'validation', icon: <CheckCircleOutlined />, label: 'Validation' },
-            ]}
+            items={menuItems}
           />
+          {user ? (
+            <Space>
+              <Tag color={user.role === 'admin' ? 'blue' : 'green'}>{user.role}</Tag>
+              <Text className="user-email">{user.email}</Text>
+              <Button icon={<LogoutOutlined />} onClick={logout} />
+            </Space>
+          ) : (
+            <Space.Compact className="login-compact">
+              <Input
+                placeholder="email@example.com"
+                value={loginEmail}
+                onChange={(event) => setLoginEmail(event.target.value)}
+                onPressEnter={handleLogin}
+              />
+              <Button type="primary" icon={<LoginOutlined />} loading={loginSending} onClick={handleLogin}>
+                Login
+              </Button>
+            </Space.Compact>
+          )}
           <Button icon={<ReloadOutlined />} loading={loading} onClick={load} />
         </Header>
         <Content className="content">
@@ -175,7 +258,7 @@ const App: React.FC = () => {
             <Alert
               type="warning"
               showIcon
-              message="Inventory needs initialization"
+              message="Netward data is not ready"
               description={error}
               action={<Button type="primary" onClick={initInventory}>Initialize</Button>}
               style={{ marginBottom: 18 }}
@@ -184,18 +267,19 @@ const App: React.FC = () => {
           {active === 'dashboard' && (
             <Dashboard
               metrics={metricCards}
-              issues={issues}
               errorCount={errorCount}
               warningCount={warningCount}
               inventory={inventory}
+              isGuest={!user}
             />
           )}
-          {active === 'inventory' && <InventoryView inventory={inventory} />}
-          {active === 'config' && <ConfigView config={config} diff={diff} />}
-          {active === 'validation' && <ValidationView issues={issues} />}
+          {active === 'inventory' && user && <InventoryView inventory={inventory} />}
+          {active === 'config' && user && <ConfigView config={config} diff={diff} />}
+          {active === 'validation' && user && <ValidationView issues={issues} />}
+          {active === 'settings' && user?.role === 'admin' && <SettingsView settings={settings} onRunBackup={load} email={user.email} />}
         </Content>
         <Footer style={{ textAlign: 'center', background: 'transparent' }}>
-          Netward Manager / 網境管家 · local-first SSH, VPN and OpenWrt inventory
+          Netward Manager / 網境管家 · guest summary, user inventory, admin settings
         </Footer>
       </Layout>
     </ConfigProvider>
@@ -204,16 +288,16 @@ const App: React.FC = () => {
 
 function Dashboard({
   metrics,
-  issues,
   errorCount,
   warningCount,
   inventory,
+  isGuest,
 }: {
   metrics: Array<{ title: string; value: number; icon: React.ReactNode }>;
-  issues: ValidationIssue[];
   errorCount: number;
   warningCount: number;
   inventory: Inventory;
+  isGuest: boolean;
 }) {
   return (
     <>
@@ -223,6 +307,15 @@ function Dashboard({
           Central inventory for routers, VPN profiles, SSH hosts, identities, and trust relationships.
         </Paragraph>
       </div>
+      {isGuest && (
+        <Alert
+          type="info"
+          showIcon
+          message="Guest view"
+          description="Guests can only see aggregate counts. Login with an email magic link to inspect inventory details."
+          style={{ marginBottom: 18 }}
+        />
+      )}
       <Row gutter={[16, 16]} className="metric-row">
         {metrics.map((metric) => (
           <Col xs={12} md={8} xl={4} key={metric.title}>
@@ -238,26 +331,28 @@ function Dashboard({
             <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? `${errorCount} blocking issue(s)` : 'No blocking validation errors'} />
               <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? `${warningCount} warning(s)` : 'No warnings'} />
-              <Text type="secondary">Remote changes are intentionally excluded from the MVP; generated config is previewable before apply.</Text>
+              <Text type="secondary">SQLite is the primary local database. PostgreSQL backup is optional and environment-driven.</Text>
             </Space>
           </Card>
         </Col>
-        <Col xs={24} lg={15}>
-          <Card title="Recent Inventory" className="soft-card table-card">
-            <Table
-              size="small"
-              rowKey="name"
-              pagination={false}
-              dataSource={[...inventory.hosts, ...inventory.routers].slice(0, 8)}
-              columns={[
-                { title: 'Name', dataIndex: 'name' },
-                { title: 'Host', dataIndex: 'host_name', render: (v, row) => v || row.hostname || '-' },
-                { title: 'Network', dataIndex: 'network', render: (v) => v || '-' },
-                { title: 'Tags', dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
-              ]}
-            />
-          </Card>
-        </Col>
+        {!isGuest && (
+          <Col xs={24} lg={15}>
+            <Card title="Recent Inventory" className="soft-card table-card">
+              <Table
+                size="small"
+                rowKey="name"
+                pagination={false}
+                dataSource={[...inventory.hosts, ...inventory.routers].slice(0, 8)}
+                columns={[
+                  { title: 'Name', dataIndex: 'name' },
+                  { title: 'Host', dataIndex: 'host_name', render: (v, row) => v || row.hostname || '-' },
+                  { title: 'Network', dataIndex: 'network', render: (v) => v || '-' },
+                  { title: 'Tags', dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
+                ]}
+              />
+            </Card>
+          </Col>
+        )}
       </Row>
     </>
   );
@@ -304,15 +399,78 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
       ) : (
         <div className="issue-list">
           {issues.map((issue, index) => (
-            <Alert
-              key={`${issue.code}-${index}`}
-              type={issue.severity === 'error' ? 'error' : 'warning'}
-              showIcon
-              message={`${issue.code}: ${issue.message}`}
-            />
+            <Alert key={`${issue.code}-${index}`} type={issue.severity === 'error' ? 'error' : 'warning'} showIcon message={`${issue.code}: ${issue.message}`} />
           ))}
         </div>
       )}
+    </>
+  );
+}
+
+function SettingsView({ settings, onRunBackup, email }: { settings: Settings | null; onRunBackup: () => void; email: string }) {
+  const [running, setRunning] = useState(false);
+  const runBackup = async () => {
+    setRunning(true);
+    try {
+      await axios.post('/api/backup/run', null, { params: { email } });
+      message.success('Backup completed.');
+      onRunBackup();
+    } catch (err: any) {
+      message.error(err?.response?.data?.error || 'Backup failed.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <>
+      <Title level={2}>Settings</Title>
+      <Row gutter={[16, 16]}>
+        <Col xs={24} lg={10}>
+          <Card title="Runtime" className="soft-card">
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Text>SQLite: {settings?.database_url || '-'}</Text>
+              <Text>Admin: {settings?.admin_email || '-'}</Text>
+              <Text>SMTP relay: {settings?.smtp_configured ? 'configured' : 'not configured'}</Text>
+              <Text>PostgreSQL backup: {settings?.postgres_backup_configured ? 'configured' : 'not configured'}</Text>
+              <Text>Backup interval: {settings?.postgres_backup_interval_seconds || '-'} seconds</Text>
+              <Button type="primary" disabled={!settings?.postgres_backup_configured} loading={running} onClick={runBackup}>
+                Run Backup
+              </Button>
+            </Space>
+          </Card>
+        </Col>
+        <Col xs={24} lg={14}>
+          <Card title="Application Settings" className="soft-card table-card">
+            <Table
+              size="small"
+              rowKey="key"
+              dataSource={settings?.settings || []}
+              columns={[
+                { title: 'Key', dataIndex: 'key' },
+                { title: 'Value', dataIndex: 'value' },
+                { title: 'Updated', dataIndex: 'updated_at' },
+              ]}
+            />
+          </Card>
+        </Col>
+        <Col span={24}>
+          <Card title="Backup Runs" className="soft-card table-card">
+            <Table
+              size="small"
+              rowKey="id"
+              dataSource={settings?.backup_runs || []}
+              columns={[
+                { title: 'ID', dataIndex: 'id', width: 80 },
+                { title: 'Status', dataIndex: 'status', render: (v) => <Tag color={v === 'success' ? 'green' : v === 'error' ? 'red' : 'blue'}>{v}</Tag> },
+                { title: 'Message', dataIndex: 'message' },
+                { title: 'Started', dataIndex: 'started_at' },
+                { title: 'Finished', dataIndex: 'finished_at' },
+              ]}
+            />
+          </Card>
+        </Col>
+      </Row>
     </>
   );
 }

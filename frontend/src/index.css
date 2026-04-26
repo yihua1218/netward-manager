@@ -47,6 +47,17 @@ pre {
   background: linear-gradient(135deg, #0071e3, #20a67a);
 }
 
+.login-compact {
+  width: min(360px, 34vw);
+}
+
+.user-email {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .content {
   width: min(1440px, calc(100% - 40px));
   margin: 0 auto;
@@ -95,6 +106,10 @@ pre {
   }
 
   .brand {
+    width: 100%;
+  }
+
+  .login-compact {
     width: 100%;
   }
 

@@ -14,6 +14,7 @@ The current implementation focuses on the MVP from `REQUIREMENTS.md`:
 ## Quick Start
 
 ```bash
+cp .env.example .env
 cargo run -- init
 cargo run -- inventory
 cargo run -- ssh validate
@@ -40,6 +41,10 @@ cargo run -- server
 ```
 
 Then open `http://127.0.0.1:4173`.
+
+Guests can only see aggregate statistics. Login is passwordless: enter an email address and Netward will send a magic link if SMTP is configured, or log the link on the server during local development. `ADMIN_EMAIL` receives the admin role; other authenticated users receive the user role.
+
+Netward stores runtime data in local SQLite by default. Set `POSTGRES_BACKUP_URL` to enable periodic PostgreSQL backup mirroring.
 
 For frontend development:
 
