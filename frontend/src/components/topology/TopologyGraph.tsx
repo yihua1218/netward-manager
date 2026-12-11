@@ -98,6 +98,14 @@ const stylesheet: any[] = [
     style: { 'border-color': '#d92d20' },
   },
   {
+    selector: 'node[status = "historical"]',
+    style: { 'border-style': 'dashed', 'border-color': '#8e8e93' },
+  },
+  {
+    selector: 'edge[freshness = "historical"]',
+    style: { 'line-style': 'dashed' },
+  },
+  {
     selector: 'edge',
     style: {
       label: 'data(label)',
@@ -212,6 +220,7 @@ export function TopologyGraph({
             target: edge.target,
             label: edge.label,
             type: edge.type,
+            freshness: edge.label?.endsWith('(historical)') ? 'historical' : 'observed',
             metadata: edge.metadata,
           },
         })),

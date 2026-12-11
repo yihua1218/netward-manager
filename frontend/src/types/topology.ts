@@ -1,6 +1,6 @@
 export type TopologyNodeType = 'network' | 'subnet' | 'router' | 'host' | 'vpn' | 'ssh_key';
-export type TopologyEdgeType = 'lan' | 'gateway' | 'vpn' | 'ssh' | 'proxy_jump' | 'trust' | 'route';
-export type TopologyStatus = 'ok' | 'warning' | 'error' | 'unknown';
+export type TopologyEdgeType = 'belongs_to' | 'lan' | 'gateway' | 'vpn' | 'ssh' | 'proxy_jump' | 'trust' | 'route';
+export type TopologyStatus = string;
 
 export type TopologyNode = {
   id: string;
@@ -20,6 +20,7 @@ export type TopologyEdge = {
 };
 
 export type TopologyResponse = {
+  snapshot_version?: string;
   nodes: TopologyNode[];
   edges: TopologyEdge[];
 };

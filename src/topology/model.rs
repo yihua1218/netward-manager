@@ -3,6 +3,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TopologyResponse {
+    pub snapshot_version: String,
     pub nodes: Vec<TopologyNode>,
     pub edges: Vec<TopologyEdge>,
 }

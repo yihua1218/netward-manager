@@ -1,19 +1,20 @@
-use crate::ai::AiClient;
 use crate::backup;
 use crate::config::{normalize_email, Config};
 use crate::db;
 use crate::inventory::{Inventory, InventorySummary};
 use crate::models::User;
-use crate::ssh_config::{render_ssh_config, validate_inventory};
+use crate::probe::Authority;
+use crate::ssh_config::validate_inventory;
 use crate::ssh_import;
-use crate::topology::{build_topology, export_plantuml, TopologyResponse};
+use crate::topology::{export_plantuml, TopologyEdge, TopologyNode, TopologyResponse};
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use lettre::{
     message::Mailbox, transport::smtp::authentication::Credentials, AsyncSmtpTransport,
@@ -23,11 +24,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
@@ -35,15 +35,15 @@ struct AppState {
     repo: PathBuf,
     pool: SqlitePool,
     config: Config,
-    ai_client: AiClient,
+    authority: Authority,
+    #[cfg(test)]
+    test_mailbox: Option<Arc<RwLock<Vec<(String, String)>>>>,
     probe_jobs: Arc<RwLock<BTreeMap<String, ProbeJob>>>,
     import_jobs: Arc<RwLock<BTreeMap<String, ImportJob>>>,
 }
 
-#[derive(Deserialize)]
-struct AuthQuery {
-    email: Option<String>,
-}
+#[derive(Clone)]
+struct Principal(Option<User>);
 
 #[derive(Deserialize)]
 struct UpdateSettingRequest {
@@ -76,7 +76,6 @@ struct ArchiveKeyRef {
 
 #[derive(Deserialize)]
 struct ProbeStatusQuery {
-    email: Option<String>,
     job_id: String,
 }
 
@@ -89,6 +88,11 @@ struct MergeHostsRequest {
 #[derive(Deserialize)]
 struct MergeHostValues {
     alias: String,
+    host_name: Option<String>,
+    ssh_user: Option<String>,
+    ssh_port: Option<u16>,
+    identity_file: Option<String>,
+    proxy_jump: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,13 +107,7 @@ struct CreateHostRequest {
 }
 
 #[derive(Deserialize)]
-struct RestoreConfigRequest {
-    path: String,
-}
-
-#[derive(Deserialize)]
 struct ProblemReportRequest {
-    email: Option<String>,
     category: String,
     subject: String,
     details: String,
@@ -125,17 +123,12 @@ struct UpdateProblemReportRequest {
 
 #[derive(Deserialize)]
 struct AssistantChatRequest {
-    email: Option<String>,
     message: String,
-    guest_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AssistantFeedbackRequest {
-    email: Option<String>,
-    ai_reply: String,
     rating: String,
-    suggestion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -169,36 +162,16 @@ struct ApiError {
 #[derive(Serialize)]
 struct ConfigPreview {
     config: String,
+    version: String,
+    source: &'static str,
+    target: &'static str,
+    omitted: usize,
 }
 
-#[derive(Serialize)]
-struct DiffPreview {
-    diff: String,
-}
-
-#[derive(Serialize)]
-struct ConfigBackupResponse {
-    current: Option<SshConfigAnalysis>,
-    backups: Vec<SshConfigAnalysis>,
-    remote_configs: Vec<SshConfigAnalysis>,
-}
-
-#[derive(Serialize)]
-struct SshConfigAnalysis {
-    id: String,
-    path: String,
-    source_label: String,
-    source_host: Option<String>,
-    captured_at: Option<String>,
-    host_count: usize,
-    issues: Vec<ConfigIssue>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct ConfigIssue {
-    severity: String,
-    code: String,
-    message: String,
+#[derive(Deserialize)]
+struct DiffRequest {
+    baseline: String,
+    version: String,
 }
 
 #[derive(Serialize)]
@@ -210,6 +183,9 @@ struct HostGroup {
 
 #[derive(Debug, Clone, Serialize)]
 struct NetworkInventoryResponse {
+    snapshot_version: String,
+    hosts: Vec<serde_json::Value>,
+    interfaces: Vec<NetworkHost>,
     networks: Vec<DiscoveredNetwork>,
     routes: Vec<DiscoveredRoute>,
     vpns: Vec<DiscoveredOpenVpn>,
@@ -233,6 +209,8 @@ struct DiscoveredNetwork {
 
 #[derive(Debug, Clone, Serialize)]
 struct NetworkHost {
+    captured_at: String,
+    network_cidr: Option<String>,
     host_id: String,
     host_alias: String,
     interface_name: String,
@@ -240,10 +218,17 @@ struct NetworkHost {
     mac_address: Option<String>,
     address_source: Option<String>,
     interface_kind: Option<String>,
+    admin_up: Option<bool>,
+    link_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct DiscoveredRoute {
+    host_id: String,
+    captured_at: String,
+    route_scope: Option<String>,
+    table_name: Option<String>,
+    metric: Option<u32>,
     host_alias: String,
     interface_name: Option<String>,
     ip_family: String,
@@ -255,22 +240,26 @@ struct DiscoveredRoute {
 
 #[derive(Debug, Clone, Serialize)]
 struct DiscoveredOpenVpn {
+    host_id: String,
+    captured_at: String,
+    config_present: bool,
+    tunnel_status: &'static str,
+    peer_status: &'static str,
+    route_status: &'static str,
     host_alias: String,
     config_path: String,
     mode: Option<String>,
-    enabled: Option<String>,
     status: Option<String>,
     proto: Option<String>,
     dev: Option<String>,
-    remote: Option<String>,
     local_port: Option<String>,
-    tunnel_network: Option<String>,
-    routes: Vec<String>,
-    raw_config: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct RouterClient {
+    router_id: String,
+    captured_at: String,
+    device_key: Option<String>,
     router_alias: String,
     source: String,
     ip_address: Option<String>,
@@ -283,6 +272,8 @@ struct RouterClient {
 
 #[derive(Debug, Clone, Serialize)]
 struct RouterTopologyObservation {
+    router_id: String,
+    captured_at: String,
     router_alias: String,
     source: String,
     local_interface: Option<String>,
@@ -302,10 +293,15 @@ struct ParsedInterface {
     network_cidr: Option<String>,
     address_source: Option<String>,
     interface_kind: Option<String>,
+    admin_up: Option<bool>,
+    link_state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ParsedRoute {
+    route_scope: Option<String>,
+    table_name: Option<String>,
+    metric: Option<u32>,
     interface_name: Option<String>,
     ip_family: String,
     destination: String,
@@ -319,15 +315,10 @@ struct ParsedRoute {
 struct ParsedOpenVpn {
     config_path: String,
     mode: Option<String>,
-    enabled: Option<String>,
     status: Option<String>,
     proto: Option<String>,
     dev: Option<String>,
-    remote: Option<String>,
     local_port: Option<String>,
-    tunnel_network: Option<String>,
-    routes: Vec<String>,
-    raw_config: String,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +351,7 @@ struct ProbeJob {
     completed: usize,
     success: usize,
     failed: usize,
+    partial: usize,
     status: String,
     message: Option<String>,
 }
@@ -372,6 +364,8 @@ struct ImportJob {
     completed: usize,
     imported: usize,
     failed: usize,
+    missing: usize,
+    outcomes: BTreeMap<String, String>,
     status: String,
     message: Option<String>,
 }
@@ -384,7 +378,6 @@ struct AboutResponse {
     mvp_scope: &'static str,
     auth: &'static str,
     database: &'static str,
-    postgres_backup_configured: bool,
     assistant_name: &'static str,
     assistant_scope: &'static str,
     feedback: &'static str,
@@ -404,20 +397,31 @@ struct SettingsResponse {
 pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
     let config = Config::from_env(bind);
     let pool = db::connect(&config.database_url).await?;
-    if let Err(err) = ssh_import::import_from_config(&pool, &config).await {
-        tracing::warn!("startup SSH import failed: {err:#}");
+    if let Err(_err) = ssh_import::import_from_config(&pool, &config).await {
+        tracing::warn!("startup SSH import failed");
     }
     backup::spawn_periodic_backup(pool.clone(), config.clone());
 
     let state = AppState {
         repo,
         pool,
-        ai_client: AiClient::new(&config),
+        authority: Authority::load().await?,
         config,
+        #[cfg(test)]
+        test_mailbox: None,
         probe_jobs: Arc::new(RwLock::new(BTreeMap::new())),
         import_jobs: Arc::new(RwLock::new(BTreeMap::new())),
     };
-    let app = Router::new()
+    let app = app_router(state);
+
+    let addr: SocketAddr = bind.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn app_router(state: AppState) -> Router {
+    Router::new()
         .route("/api/about", get(about))
         .route("/api/problem-reports", get(problem_reports))
         .route("/api/problem-reports", post(post_problem_report))
@@ -427,6 +431,7 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
         .route("/api/me", get(get_me))
         .route("/api/auth/magic-link", post(post_magic_link))
         .route("/api/auth/verify", post(post_verify))
+        .route("/api/auth/logout", post(logout))
         .route("/api/inventory", get(get_inventory))
         .route("/api/networks", get(networks))
         .route("/api/topology", get(get_topology))
@@ -437,11 +442,11 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
         .route("/api/summary", get(summary))
         .route("/api/validate", get(validate))
         .route("/api/config/preview", get(config_preview))
-        .route("/api/config/diff", get(config_diff))
-        .route("/api/config/backups", get(config_backups))
-        .route("/api/config/backup-now", post(config_backup_now))
-        .route("/api/config/apply", post(config_apply_generated))
-        .route("/api/config/restore", post(config_restore_backup))
+        .route("/api/config/diff", post(config_diff))
+        .route("/api/config/backups", get(retired_config_operation))
+        .route("/api/config/backup-now", post(retired_config_operation))
+        .route("/api/config/apply", post(retired_config_operation))
+        .route("/api/config/restore", post(retired_config_operation))
         .route("/api/settings", get(settings))
         .route("/api/settings", put(update_setting))
         .route("/api/user-settings", get(user_settings))
@@ -469,6 +474,8 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
         .route("/api/backup/run", post(run_backup))
         .route("/api/init", post(init_inventory))
         .route("/dashboard", get(spa_index))
+        .route("/networks", get(spa_index))
+        .route("/assistant", get(spa_index))
         .route("/inventory", get(spa_index))
         .route("/topology", get(spa_index))
         .route("/config", get(spa_index))
@@ -480,17 +487,11 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
             ServeDir::new("frontend/dist")
                 .not_found_service(ServeFile::new("frontend/dist/index.html")),
         )
-        .layer(CorsLayer::permissive())
-        .with_state(state);
-
-    let addr: SocketAddr = bind.parse()?;
-    println!("Netward Manager listening on http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+        .layer(middleware::from_fn_with_state(state.clone(), api_boundary))
+        .with_state(state)
 }
 
-async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
+async fn about() -> Json<AboutResponse> {
     Json(AboutResponse {
         name: "Netward Manager",
         chinese_name: "網境管家",
@@ -498,7 +499,6 @@ async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
         mvp_scope: "local inventory and SSH config generation",
         auth: "email magic link",
         database: "SQLite primary, optional PostgreSQL backup",
-        postgres_backup_configured: state.config.postgres_backup_url.is_some(),
         assistant_name: "Netward Assistant",
         assistant_scope: "SSH inventory, OpenWrt/router discovery, VPN visibility, key audit, config backup and validation guidance",
         feedback: "Users can report problems from the About page; reports are stored locally in SQLite.",
@@ -512,22 +512,118 @@ async fn spa_index() -> impl IntoResponse {
     }
 }
 
-async fn get_me(
-    State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
-) -> impl IntoResponse {
-    let Some(email) = query.email.map(normalize_email).filter(|v| !v.is_empty()) else {
-        return Json(None::<User>).into_response();
-    };
+const SESSION: &str = "netward_session";
+const SESSION_AGE: u64 = 8 * 60 * 60;
 
-    match db::get_user(&state.pool, &email).await {
-        Ok(Some(mut user)) => {
-            user.role = role_for_email(&state, &email);
-            Json(Some(user)).into_response()
+#[derive(Serialize)]
+struct UserView {
+    id: String,
+    email: String,
+    role: String,
+    display_name: Option<String>,
+    preferred_language: String,
+}
+
+impl From<User> for UserView {
+    fn from(user: User) -> Self {
+        Self {
+            id: user.id,
+            email: user.email,
+            role: user.role,
+            display_name: user.display_name,
+            preferred_language: user.preferred_language,
         }
-        Ok(None) => Json(None::<User>).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
+}
+
+fn read_session(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == SESSION && uuid::Uuid::parse_str(value).is_ok()).then_some(value)
+        })
+}
+
+fn session_cookie(config: &Config, token: &str, age: u64) -> String {
+    let secure = if config.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("{SESSION}={token}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={age}{secure}")
+}
+
+async fn api_boundary(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if !path.starts_with("/api/") {
+        let mut response = next.run(request).await;
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return response;
+    }
+    let method = request.method();
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let origin = request.headers().get(header::ORIGIN);
+        let expected = url::Url::parse(&state.config.public_url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization());
+        let origin_ok = origin.is_none_or(|value| value.to_str().ok() == expected.as_deref());
+        let fetch_ok = request
+            .headers()
+            .get("sec-fetch-site")
+            .is_none_or(|value| value == "same-origin" || value == "none");
+        if !origin_ok || !fetch_ok {
+            return error(
+                StatusCode::FORBIDDEN,
+                anyhow!("same-origin request required"),
+            );
+        }
+    }
+    let public = matches!(
+        (method, path),
+        (&Method::GET, "/api/about" | "/api/me" | "/api/summary")
+            | (
+                &Method::POST,
+                "/api/auth/magic-link"
+                    | "/api/auth/verify"
+                    | "/api/auth/logout"
+                    | "/api/assistant/chat"
+                    | "/api/problem-reports"
+            )
+    );
+    let token = read_session(request.headers());
+    let mut principal = match token {
+        Some(token) => match db::session_user(&state.pool, token).await {
+            Ok(user) => user,
+            Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        },
+        None => None,
+    };
+    if let Some(user) = principal.as_mut() {
+        user.role = role_for_email(&state, &user.email);
+    } else if !public {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    }
+    request.extensions_mut().insert(Principal(principal));
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn get_me(Extension(Principal(principal)): Extension<Principal>) -> Json<Option<UserView>> {
+    Json(principal.map(UserView::from))
 }
 
 async fn post_magic_link(
@@ -535,69 +631,123 @@ async fn post_magic_link(
     Json(payload): Json<MagicLinkRequest>,
 ) -> impl IntoResponse {
     let email = normalize_email(payload.email);
-    if !email.contains('@') {
+    if email.len() > 254 || email.parse::<lettre::Address>().is_err() {
         return error(StatusCode::BAD_REQUEST, anyhow!("valid email is required"));
     }
+    let Ok(url) = url::Url::parse(&state.config.public_url) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            anyhow!("login unavailable"),
+        );
+    };
+    if url.scheme() != "https"
+        && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            anyhow!("login requires an HTTPS public URL"),
+        );
+    }
+    let delivery_configured = state.config.smtp_relay_host.is_some();
+    #[cfg(test)]
+    let delivery_configured = delivery_configured || state.test_mailbox.is_some();
+    if !delivery_configured {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            anyhow!("login email delivery unavailable"),
+        );
+    }
     let token = uuid::Uuid::new_v4().to_string();
-    let role = role_for_email(&state, &email);
-    if let Err(err) = db::upsert_magic_token(&state.pool, &email, &role, &token).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
-
-    let login_url = format!(
-        "{}/login?token={}",
-        state.config.public_url.trim_end_matches('/'),
-        token
-    );
-    println!("Magic login link for {email}: {login_url}");
-    tracing::info!("Magic login link for {email}: {login_url}");
-
-    let delivery = send_magic_link(&state.config, &email, &login_url).await;
-    match delivery {
-        Ok(()) => Json(serde_json::json!({ "status": "success" })).into_response(),
-        Err(err) => {
-            tracing::warn!("magic-link email delivery skipped/failed: {err:#}");
-            Json(serde_json::json!({
-                "status": "ok_debug",
-                "message": "Email delivery is not configured; magic link was logged on the server."
-            }))
-            .into_response()
+    match db::issue_magic_token(&state.pool, &email, &token).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                anyhow!("wait before requesting another link"),
+            )
         }
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
+    let login_url = format!(
+        "{}/login#token={token}",
+        state.config.public_url.trim_end_matches('/')
+    );
+    if deliver_magic_link(&state, &email, &login_url)
+        .await
+        .is_err()
+    {
+        let _ = db::discard_magic_token(&state.pool, &token).await;
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            anyhow!("login email delivery unavailable"),
+        );
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "accepted" })),
+    )
+        .into_response()
 }
 
 async fn post_verify(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> impl IntoResponse {
-    let token = payload.token.trim();
-    let query = sqlx::query_as::<_, User>("SELECT * FROM users WHERE magic_token = ?")
-        .bind(token)
-        .fetch_optional(&state.pool)
-        .await;
-
-    match query {
-        Ok(Some(mut user)) => {
-            if let Err(err) = db::clear_magic_token(&state.pool, &user.id).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, err);
-            }
-            user.magic_token = None;
-            user.role = role_for_email(&state, &user.email);
-            Json(Some(user)).into_response()
-        }
-        Ok(None) => Json(None::<User>).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    if uuid::Uuid::parse_str(&payload.token).is_err() {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            anyhow!("invalid or expired login link"),
+        );
     }
+    let session = uuid::Uuid::new_v4().to_string();
+    match db::redeem_magic_token(
+        &state.pool,
+        &payload.token,
+        &session,
+        SESSION_AGE as i64,
+        read_session(&headers),
+    )
+    .await
+    {
+        Ok(Some(mut user)) => {
+            user.role = role_for_email(&state, &user.email);
+            (
+                [(
+                    header::SET_COOKIE,
+                    session_cookie(&state.config, &session, SESSION_AGE),
+                )],
+                Json(UserView::from(user)),
+            )
+                .into_response()
+        }
+        Ok(None) => error(
+            StatusCode::UNAUTHORIZED,
+            anyhow!("invalid or expired login link"),
+        ),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(token) = read_session(&headers) {
+        if let Err(err) = db::delete_session(&state.pool, token).await {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, session_cookie(&state.config, "", 0))],
+    )
+        .into_response()
 }
 
 async fn post_problem_report(
     State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<ProblemReportRequest>,
 ) -> impl IntoResponse {
-    let email = payload
-        .email
-        .map(normalize_email)
-        .filter(|value| !value.is_empty());
+    let email = principal.map(|user| user.email);
     if payload.subject.trim().is_empty() || payload.details.trim().is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -623,9 +773,9 @@ async fn post_problem_report(
 
 async fn problem_reports(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     let sql = if user.role == "admin" {
@@ -661,11 +811,11 @@ async fn problem_reports(
 
 async fn update_problem_report(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<UpdateProblemReportRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if user.role != "admin" {
@@ -705,35 +855,22 @@ async fn update_problem_report(
     }
 }
 
-async fn post_assistant_chat(
-    State(state): State<AppState>,
-    Json(payload): Json<AssistantChatRequest>,
-) -> impl IntoResponse {
-    let email = payload
-        .email
-        .map(normalize_email)
-        .filter(|value| !value.is_empty());
+async fn post_assistant_chat(Json(payload): Json<AssistantChatRequest>) -> impl IntoResponse {
     let message = payload.message.trim();
     if message.is_empty() {
         return error(StatusCode::BAD_REQUEST, anyhow!("message is required"));
     }
-    let response = assistant_reply(
-        &state,
-        email.as_deref(),
-        payload.guest_name.as_deref(),
-        message,
-    )
-    .await;
-    let _ = sqlx::query(
-        "INSERT INTO assistant_chat_logs (id, owner_email, user_message, assistant_reply)
-         VALUES (?, ?, ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&email)
-    .bind(message)
-    .bind(&response.reply)
-    .execute(&state.pool)
-    .await;
+    let response = AssistantResponse {
+        reply: deterministic_assistant_reply(
+            None,
+            message,
+            "No private inventory is accessed by the assistant.",
+        ),
+        total_tokens: 0,
+        duration_ms: 0,
+        finish_reason: Some("local".to_string()),
+        source: "local",
+    };
     Json(serde_json::json!({
         "reply": response.reply,
         "total_tokens": response.total_tokens,
@@ -748,12 +885,10 @@ async fn post_assistant_chat(
 
 async fn post_assistant_feedback(
     State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<AssistantFeedbackRequest>,
 ) -> impl IntoResponse {
-    let email = payload
-        .email
-        .map(normalize_email)
-        .filter(|value| !value.is_empty());
+    let email = principal.map(|user| user.email);
     if !matches!(payload.rating.as_str(), "up" | "down") {
         return error(
             StatusCode::BAD_REQUEST,
@@ -761,18 +896,6 @@ async fn post_assistant_feedback(
         );
     }
     let subject = format!("Assistant feedback: {}", payload.rating);
-    let details = match payload
-        .suggestion
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(suggestion) => format!(
-            "AI reply:\n{}\n\nSuggestion:\n{}",
-            payload.ai_reply,
-            suggestion.trim()
-        ),
-        None => format!("AI reply:\n{}", payload.ai_reply),
-    };
     match sqlx::query(
         "INSERT INTO user_problem_reports (id, owner_email, category, subject, details)
          VALUES (?, ?, 'assistant-feedback', ?, ?)",
@@ -780,7 +903,7 @@ async fn post_assistant_feedback(
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(email)
     .bind(subject)
-    .bind(details)
+    .bind("")
     .execute(&state.pool)
     .await
     {
@@ -791,9 +914,9 @@ async fn post_assistant_feedback(
 
 async fn get_inventory(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match load_user_inventory(&state, &user.email, true).await {
@@ -804,9 +927,9 @@ async fn get_inventory(
 
 async fn networks(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match load_network_inventory(&state.pool, &user.email).await {
@@ -817,131 +940,103 @@ async fn networks(
 
 async fn get_topology(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(user)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = user else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    match load_user_inventory(&state, &user.email, false).await {
-        Ok(inventory) => {
-            let mut topology = build_topology(&inventory);
-            if let Ok(report) = load_network_inventory(&state.pool, &user.email).await {
-                apply_observed_router_client_counts(&mut topology, &report);
-            }
-            Json(topology).into_response()
-        }
-        Err(err) => error(StatusCode::NOT_FOUND, err),
+    match load_network_inventory(&state.pool, &user.email).await {
+        Ok(report) => Json(observed_topology(&report)).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
 async fn export_topology_plantuml(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(user)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = user else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    match load_user_inventory(&state, &user.email, false).await {
-        Ok(inventory) => {
-            let mut topology = build_topology(&inventory);
-            if let Ok(report) = load_network_inventory(&state.pool, &user.email).await {
-                apply_observed_router_client_counts(&mut topology, &report);
-            }
-            let puml = export_plantuml(&topology);
-            (
-                StatusCode::OK,
-                [("content-type", "text/plain; charset=utf-8")],
-                puml,
-            )
-                .into_response()
-        }
-        Err(err) => error(StatusCode::NOT_FOUND, err),
+    match load_network_inventory(&state.pool, &user.email).await {
+        Ok(report) => (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            export_plantuml(&observed_topology(&report)),
+        )
+            .into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
-fn apply_observed_router_client_counts(
-    topology: &mut TopologyResponse,
-    report: &NetworkInventoryResponse,
-) {
-    let mut counts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let router_identifiers = topology
-        .nodes
-        .iter()
-        .filter(|node| node.node_type == "router")
-        .flat_map(|node| {
-            let metadata = node.metadata.as_object();
-            [
-                Some(node.label.clone()),
-                metadata
-                    .and_then(|m| m.get("ip"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                metadata
-                    .and_then(|m| m.get("hostname"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            ]
-        })
-        .flatten()
-        .map(|value| value.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    for client in &report.router_clients {
-        if client.source == "bridge-fdb" {
-            continue;
-        }
-        let key = client.ip_address.as_deref().or(client.hostname.as_deref());
-        if key
-            .map(|value| router_identifiers.contains(&value.to_ascii_lowercase()))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let key = key
-            .or(client.mac_address.as_deref())
-            .unwrap_or(client.raw_line.as_str())
-            .to_string();
-        counts
-            .entry(client.router_alias.clone())
-            .or_default()
-            .insert(key);
+fn observed_topology(report: &NetworkInventoryResponse) -> TopologyResponse {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut seen = BTreeSet::new();
+    for host in &report.hosts {
+        let id = host["id"].as_str().unwrap_or_default();
+        let login = host["sections"]["login"]["status"]
+            .as_str()
+            .unwrap_or("unknown");
+        let label = host["alias"].as_str().unwrap_or(id);
+        nodes.push(TopologyNode {
+            id: format!("host:{id}"),
+            node_type: "host".into(),
+            label: label.into(),
+            status: Some(login.into()),
+            metadata: host.clone(),
+        });
     }
-
-    for node in &mut topology.nodes {
-        if node.node_type != "router" {
+    // Equal private prefixes on unrelated stations do not prove a shared segment.
+    for iface in &report.interfaces {
+        let Some(cidr) = &iface.network_cidr else {
+            continue;
+        };
+        let id = format!("subnet:{}:{}:{}", iface.host_id, iface.interface_name, cidr);
+        if !seen.insert(id.clone()) {
             continue;
         }
-        let observed = counts.get(&node.label).map(BTreeSet::len).unwrap_or(0);
-        if let Some(metadata) = node.metadata.as_object_mut() {
-            let inventory_count = metadata
-                .get("connectedHostCount")
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0) as usize;
-            let connected = if observed > 0 {
-                observed
+        let host = report.hosts.iter().find(|host| host["id"] == iface.host_id);
+        let network = host.map(|h| &h["sections"]["network"]);
+        let latest_login_ok =
+            host.and_then(|h| h["sections"]["login"]["status"].as_str()) == Some("ok");
+        let freshness =
+            if latest_login_ok && network.and_then(|v| v["status"].as_str()) == Some("ok") {
+                "observed"
             } else {
-                inventory_count
+                "historical"
             };
-            metadata.insert(
-                "connectedHostCount".to_string(),
-                serde_json::json!(connected),
-            );
-            metadata.insert(
-                "observedClientCount".to_string(),
-                serde_json::json!(observed),
-            );
-        }
+        nodes.push(TopologyNode {
+            id: id.clone(),
+            node_type: "subnet".into(),
+            label: cidr.clone(),
+            status: Some(freshness.into()),
+            metadata: serde_json::json!({"capture": iface, "source": network}),
+        });
+        edges.push(TopologyEdge {
+            id: format!("link:{id}"),
+            source: format!("host:{}", iface.host_id),
+            target: id,
+            edge_type: "belongs_to".into(),
+            label: Some(format!("{} ({freshness})", iface.interface_name)),
+            metadata: serde_json::json!({"capture": iface, "source": network}),
+        });
+    }
+    TopologyResponse {
+        snapshot_version: report.snapshot_version.clone(),
+        nodes,
+        edges,
     }
 }
 
 async fn summary(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let user = authenticated_user(&state, query.email).await;
+    let user = principal;
     let inventory_result = if let Some(user) = user.as_ref() {
         load_user_inventory(&state, &user.email, false).await
     } else {
-        load_guest_summary_inventory(&state).await
+        Ok(Inventory::default())
     };
     match inventory_result {
         Ok(inventory) => {
@@ -952,15 +1047,27 @@ async fn summary(
             let extra = if let Some(user) = user.as_ref() {
                 summary_extra(&state.pool, Some(&user.email)).await
             } else {
-                summary_extra(&state.pool, None).await
+                Ok((0, 0, 0))
             };
             if let Ok(extra) = extra {
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("archived_hosts".to_string(), serde_json::json!(extra.0));
                     obj.insert("duplicate_hosts".to_string(), serde_json::json!(extra.1));
                     obj.insert("merge_suggestions".to_string(), serde_json::json!(extra.2));
-                    if let Ok(user_count) = user_count(&state.pool).await {
-                        obj.insert("users".to_string(), serde_json::json!(user_count));
+                    if let Some(user) = user.as_ref() {
+                        let completed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM host_probe_sections p WHERE p.owner_email=? AND p.section='network' AND p.good_at IS NOT NULL AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id=p.host_entry_id AND h.owner_email=p.owner_email AND h.archived_at IS NULL)").bind(&user.email).fetch_one(&state.pool).await;
+                        let observed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM (SELECT DISTINCT i.host_entry_id,i.network_cidr FROM host_network_interfaces i WHERE i.owner_email=? AND i.network_cidr IS NOT NULL AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id=i.host_entry_id AND h.owner_email=i.owner_email AND h.archived_at IS NULL))").bind(&user.email).fetch_one(&state.pool).await;
+                        if let (Ok(completed), Ok(observed)) = (completed, observed) {
+                            obj.insert("networks".into(), serde_json::json!(observed));
+                            obj.insert(
+                                "network_status".into(),
+                                serde_json::json!(if completed > 0 {
+                                    "observed"
+                                } else {
+                                    "unknown"
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -972,9 +1079,9 @@ async fn summary(
 
 async fn validate(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match load_user_inventory(&state, &user.email, false).await {
@@ -985,147 +1092,138 @@ async fn validate(
 
 async fn config_preview(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    match load_user_inventory(&state, &user.email, false).await {
-        Ok(inventory) => Json(ConfigPreview {
-            config: render_ssh_config(&inventory),
-        })
-        .into_response(),
-        Err(err) => error(StatusCode::NOT_FOUND, err),
+    match load_host_rows(&state.pool, &user.email, None).await {
+        Ok(rows) => Json(tenant_preview(&rows)).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
 async fn config_diff(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
+    Json(payload): Json<DiffRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    match load_user_inventory(&state, &user.email, false).await {
-        Ok(inventory) => {
-            let desired = render_ssh_config(&inventory);
-            Json(DiffPreview {
-                diff: desired
-                    .lines()
-                    .map(|line| format!("+{line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            })
-            .into_response()
-        }
-        Err(err) => error(StatusCode::NOT_FOUND, err),
-    }
-}
-
-async fn config_backups(
-    State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
-) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
-        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
-    };
-    match load_config_backups(&state.pool, &user.email).await {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
-}
-
-async fn config_backup_now(
-    State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
-) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
-        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
-    };
-    match backup_current_ssh_config(&state.pool, &user.email, "manual").await {
-        Ok(Some(analysis)) => Json(analysis).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, anyhow!("~/.ssh/config not found")),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
-}
-
-async fn config_apply_generated(
-    State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
-) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
-        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
-    };
-    let inventory = match load_user_inventory(&state, &user.email, false).await {
-        Ok(inventory) => inventory,
-        Err(err) => return error(StatusCode::NOT_FOUND, err),
-    };
-    let validation = validate_inventory(&inventory);
-    if validation.has_errors() {
+    if payload.baseline.len() > 256 * 1024 {
         return error(
-            StatusCode::BAD_REQUEST,
-            anyhow!("refusing to replace ~/.ssh/config while validation has errors"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            anyhow!("baseline exceeds 256 KiB"),
         );
     }
-    if let Err(err) = backup_current_ssh_config(&state.pool, &user.email, "before-apply").await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    let rows = match load_host_rows(&state.pool, &user.email, None).await {
+        Ok(rows) => rows,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let preview = tenant_preview(&rows);
+    if preview.version != payload.version {
+        return error(
+            StatusCode::CONFLICT,
+            anyhow!("inventory changed, reload preview before comparing"),
+        );
     }
-    let target = default_ssh_config_path();
-    if let Some(parent) = target.parent() {
-        if let Err(err) = tokio::fs::create_dir_all(parent).await {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
+    Json(serde_json::json!({
+        "diff": unified_diff(&payload.baseline, &preview.config),
+        "baseline_version": content_version(&payload.baseline),
+        "version": preview.version, "source": preview.source, "target": preview.target,
+    }))
+    .into_response()
+}
+
+fn unified_diff(baseline: &str, desired: &str) -> String {
+    similar::TextDiff::from_lines(baseline, desired)
+        .unified_diff()
+        .context_radius(3)
+        .header("user-supplied baseline", "tenant SQLite preview")
+        .to_string()
+}
+
+fn content_version(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+fn tenant_preview(rows: &[sqlx::sqlite::SqliteRow]) -> ConfigPreview {
+    let mut alias_counts = BTreeMap::new();
+    for row in rows {
+        *alias_counts
+            .entry(row.get::<String, _>("alias").to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    let mut config = String::from("# Netward tenant inventory. Download only. Review before using with your own SSH client.\n");
+    let mut omitted = 0;
+    for row in rows {
+        let alias: String = row.get("alias");
+        let host = row
+            .get::<Option<String>, _>("host_name")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| alias.clone());
+        let user: Option<String> = row.get("ssh_user");
+        let port = row
+            .get::<Option<i64>, _>("ssh_port")
+            .and_then(|p| u16::try_from(p).ok());
+        let identity: Option<String> = row.get("identity_file");
+        let jump: Option<String> = row.get("proxy_jump");
+        if alias_counts[&alias.to_ascii_lowercase()] > 1
+            || !valid_connection(
+                &alias,
+                &host,
+                user.as_deref(),
+                port,
+                identity.as_deref(),
+                jump.as_deref(),
+            )
+        {
+            omitted += 1;
+            continue;
+        }
+        let host = crate::probe::endpoint(&host).unwrap_or(host);
+        config.push_str(&format!("\nHost {alias}\n  HostName {host}\n"));
+        if let Some(user) = user {
+            config.push_str(&format!("  User {user}\n"));
+        }
+        if let Some(port) = port {
+            config.push_str(&format!("  Port {port}\n"));
+        }
+        if let Some(identity) = identity {
+            config.push_str(&format!("  IdentityFile {identity}\n"));
+        }
+        if let Some(jump) = jump {
+            config.push_str(&format!("  ProxyJump {jump}\n"));
         }
     }
-    let desired = render_ssh_config(&inventory);
-    if let Err(err) = tokio::fs::write(&target, desired).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
+    if omitted > 0 {
+        config.push_str(&format!(
+            "\n# {omitted} conflicting or unsupported entries omitted.\n"
+        ));
     }
-    match store_local_config_document(&state.pool, &user.email, &target, "current").await {
-        Ok(Some(analysis)) => Json(analysis).into_response(),
-        Ok(None) => Json(serde_json::json!({ "status": "success" })).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    ConfigPreview {
+        version: content_version(&config),
+        config,
+        source: "active tenant SQLite inventory",
+        target: "download only",
+        omitted,
     }
 }
 
-async fn config_restore_backup(
-    State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
-    Json(payload): Json<RestoreConfigRequest>,
-) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
-        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
-    };
-    let backup = PathBuf::from(&payload.path);
-    if !is_allowed_ssh_config_backup(&backup) {
-        return error(StatusCode::BAD_REQUEST, anyhow!("invalid backup path"));
-    }
-    if !tokio::fs::try_exists(&backup).await.unwrap_or(false) {
-        return error(StatusCode::NOT_FOUND, anyhow!("backup not found"));
-    }
-    if let Err(err) = backup_current_ssh_config(&state.pool, &user.email, "before-restore").await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
-    let target = default_ssh_config_path();
-    if let Some(parent) = target.parent() {
-        if let Err(err) = tokio::fs::create_dir_all(parent).await {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
-        }
-    }
-    if let Err(err) = tokio::fs::copy(&backup, &target).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
-    }
-    match store_local_config_document(&state.pool, &user.email, &target, "restored").await {
-        Ok(Some(analysis)) => Json(analysis).into_response(),
-        Ok(None) => Json(serde_json::json!({ "status": "success" })).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
+async fn retired_config_operation() -> impl IntoResponse {
+    error(
+        StatusCode::GONE,
+        anyhow!("shared SSH config operations are disabled; download the tenant preview"),
+    )
 }
 
 async fn settings(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if user.role != "admin" {
@@ -1136,7 +1234,7 @@ async fn settings(
     Json(SettingsResponse {
         settings,
         backup_runs,
-        database_url: state.config.database_url.clone(),
+        database_url: "SQLite".into(),
         postgres_backup_configured: state.config.postgres_backup_url.is_some(),
         postgres_backup_interval_seconds: state.config.postgres_backup_interval_seconds,
         smtp_configured: state.config.smtp_relay_host.is_some(),
@@ -1147,10 +1245,10 @@ async fn settings(
 
 async fn update_setting(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<UpdateSettingRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if user.role != "admin" {
@@ -1164,9 +1262,9 @@ async fn update_setting(
 
 async fn user_settings(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match db::user_settings(&state.pool, &user.email).await {
@@ -1177,9 +1275,9 @@ async fn user_settings(
 
 async fn user_ssh_keys(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match sqlx::query(
@@ -1206,10 +1304,10 @@ async fn user_ssh_keys(
 
 async fn archive_ssh_keys(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<ArchiveKeysRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if payload.keys.is_empty() {
@@ -1247,10 +1345,10 @@ async fn archive_ssh_keys(
 
 async fn upsert_user_ssh_key(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<UpsertUserKeyRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match save_user_key(&state.pool, &user.email, payload).await {
@@ -1261,32 +1359,35 @@ async fn upsert_user_ssh_key(
 
 async fn generate_user_ssh_key(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<GenerateUserKeyRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     let key_type = payload.key_type.unwrap_or_else(|| "ed25519".to_string());
-    let safe_name = payload.name.replace('/', "_");
-    let base_dir = std::path::Path::new("data/user_keys").join(user.email.replace('@', "_"));
+    if !matches!(key_type.as_str(), "ed25519" | "rsa" | "ecdsa")
+        || !crate::probe::safe_atom(&payload.name)
+    {
+        return error(StatusCode::BAD_REQUEST, anyhow!("invalid key name or type"));
+    }
+    let base_dir = state.repo.join("data/user_keys").join(&user.id);
     if let Err(err) = tokio::fs::create_dir_all(&base_dir).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
     }
-    let private_path = base_dir.join(&safe_name);
-    let output = Command::new("ssh-keygen")
-        .arg("-t")
-        .arg(&key_type)
-        .arg("-N")
-        .arg("")
-        .arg("-C")
-        .arg(format!("netward:{}", user.email))
-        .arg("-f")
+    let private_path = base_dir.join(uuid::Uuid::new_v4().to_string());
+    let output = Command::new("/usr/bin/ssh-keygen")
+        .env_clear()
+        .args(["-t", &key_type, "-N", "", "-C", "netward", "-f"])
         .arg(&private_path)
+        .stdin(std::process::Stdio::null())
         .output()
         .await;
-    if let Err(err) = output {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
+    if !output.is_ok_and(|output| output.status.success()) {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            anyhow!("key generation failed"),
+        );
     }
     let public_path = private_path.with_extension("pub");
     let public_key = match tokio::fs::read_to_string(&public_path).await {
@@ -1306,13 +1407,14 @@ async fn generate_user_ssh_key(
 
 async fn authorized_keys_report(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     match sqlx::query(
-        "SELECT host_alias, ssh_user, key_type, comment, fingerprint, public_key FROM host_authorized_keys WHERE owner_email = ? ORDER BY fingerprint, host_alias",
+        "SELECT k.host_alias, k.ssh_user, k.key_type, k.comment, k.fingerprint, k.public_key, k.revoked_at, k.imported_at, k.host_entry_id
+         FROM host_authorized_keys k WHERE k.owner_email = ? AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id = k.host_entry_id AND h.owner_email = k.owner_email AND h.archived_at IS NULL) ORDER BY fingerprint, host_alias",
     )
     .bind(&user.email)
     .fetch_all(&state.pool)
@@ -1321,6 +1423,9 @@ async fn authorized_keys_report(
         Ok(rows) => Json(serde_json::json!({
             "authorized_keys": rows.into_iter().map(|row| serde_json::json!({
                 "host_alias": row.get::<String, _>("host_alias"),
+                "host_id": row.get::<String, _>("host_entry_id"),
+                "revoked_at": row.get::<Option<String>, _>("revoked_at"),
+                "imported_at": row.get::<String, _>("imported_at"),
                 "ssh_user": row.get::<Option<String>, _>("ssh_user"),
                 "key_type": row.get::<Option<String>, _>("key_type"),
                 "comment": row.get::<Option<String>, _>("comment"),
@@ -1334,10 +1439,10 @@ async fn authorized_keys_report(
 
 async fn update_user_setting(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<UpdateSettingRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if payload.key == "preferred_language" {
@@ -1358,19 +1463,26 @@ async fn update_user_setting(
 
 async fn run_ssh_import(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if user.role != "admin" {
         return error(StatusCode::FORBIDDEN, anyhow!("admin role required"));
     }
-    let owner_email = state
-        .config
-        .initial_ssh_owner_email
-        .as_deref()
-        .unwrap_or(&user.email);
+    let Some(owner_email) = state.config.initial_ssh_owner_email.as_deref() else {
+        return error(
+            StatusCode::FORBIDDEN,
+            anyhow!("operator import is not configured"),
+        );
+    };
+    if owner_email != user.email {
+        return error(
+            StatusCode::FORBIDDEN,
+            anyhow!("operator import is scoped to its configured owner"),
+        );
+    }
     match ssh_import::import_initial_host(&state.pool, &state.config, owner_email).await {
         Ok(report) => Json(report).into_response(),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1379,184 +1491,154 @@ async fn run_ssh_import(
 
 async fn ssh_host_groups(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    match load_host_rows(&state.pool, &user.email, None).await {
-        Ok(rows) => {
-            let mut probed_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut exact_host: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut openwrt_identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut subnet: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut similar: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for row in rows {
-                let id = row.get::<String, _>("id");
-                let alias = row.get::<String, _>("alias");
-                let host_name = row
-                    .get::<Option<String>, _>("host_name")
-                    .unwrap_or_default();
-                if let Some(machine_id) = row
-                    .try_get::<Option<String>, _>("probed_machine_id")
-                    .ok()
-                    .flatten()
-                {
-                    probed_identity
-                        .entry(format!("machine-id:{machine_id}"))
-                        .or_default()
-                        .push(id.clone());
-                } else if let Some(hostname) = row
-                    .try_get::<Option<String>, _>("probed_hostname")
-                    .ok()
-                    .flatten()
-                {
-                    probed_identity
-                        .entry(format!("hostname:{hostname}"))
-                        .or_default()
-                        .push(id.clone());
-                }
-                let endpoint_key = ssh_host_identity_key(&host_name, &alias);
-                if endpoint_key != "unknown" {
-                    exact_host
-                        .entry(endpoint_key.clone())
-                        .or_default()
-                        .push(id.clone());
-                }
-                let tags = row_tags(&row);
-                let distro = row.get::<Option<String>, _>("distro").unwrap_or_default();
-                if tags.iter().any(|tag| tag == "openwrt" || tag == "router") || distro == "openwrt"
-                {
-                    openwrt_identity
-                        .entry(endpoint_key)
-                        .or_default()
-                        .push(id.clone());
-                }
-                subnet
-                    .entry(ipv4_subnet_key(&host_name))
-                    .or_default()
-                    .push(id.clone());
-                let sig = format!(
-                    "user={} port={} identity={} proxy={}",
-                    row.get::<Option<String>, _>("ssh_user").unwrap_or_default(),
-                    row.get::<Option<i64>, _>("ssh_port").unwrap_or(22),
-                    row.get::<Option<String>, _>("identity_file")
-                        .unwrap_or_default(),
-                    row.get::<Option<String>, _>("proxy_jump")
-                        .unwrap_or_default()
-                );
-                similar.entry(sig).or_default().push(id);
-            }
-            let groups =
-                probed_identity
-                    .into_iter()
-                    .filter(|(_, ids)| ids.len() > 1)
-                    .map(|(key, ids)| HostGroup {
-                        label: format!("Same probed host {key}"),
-                        key: format!("probed:{key}"),
-                        host_ids: ids,
-                    })
-                    .chain(openwrt_identity
-                    .into_iter()
-                    .filter(|(_, ids)| ids.len() > 1)
-                    .map(|(key, ids)| HostGroup {
-                        label: format!("OpenWrt duplicate {key}"),
-                        key: format!("openwrt:{key}"),
-                        host_ids: ids,
-                    }))
-                    .chain(exact_host.into_iter().filter(|(_, ids)| ids.len() > 1).map(
-                        |(key, ids)| HostGroup {
-                            label: format!("Same host {key}"),
-                            key: format!("host:{key}"),
-                            host_ids: ids,
-                        },
-                    ))
-                    .chain(
-                        subnet
-                            .into_iter()
-                            .filter(|(_, ids)| ids.len() > 1)
-                            .map(|(key, ids)| HostGroup {
-                                label: format!("Subnet {key}"),
-                                key: format!("subnet:{key}"),
-                                host_ids: ids,
-                            }),
-                    )
-                    .chain(similar.into_iter().filter(|(_, ids)| ids.len() > 1).map(
-                        |(key, ids)| HostGroup {
-                            label: format!("Similar {key}"),
-                            key: format!("similar:{key}"),
-                            host_ids: ids,
-                        },
-                    ))
-                    .collect::<Vec<_>>();
-            Json(serde_json::json!({ "groups": groups })).into_response()
+    let rows = match load_host_rows(&state.pool, &user.email, None).await {
+        Ok(rows) => rows,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let mut endpoints = BTreeMap::<String, Vec<String>>::new();
+    let mut clues = BTreeMap::<String, Vec<String>>::new();
+    for row in rows {
+        let id: String = row.get("id");
+        let source: String = row.get("source_id");
+        let alias: String = row.get("alias");
+        if let Some(host) =
+            crate::probe::endpoint(&row.get::<Option<String>, _>("host_name").unwrap_or(alias))
+        {
+            let signature = serde_json::json!([
+                source,
+                host,
+                row.get::<Option<String>, _>("ssh_user"),
+                row.get::<Option<i64>, _>("ssh_port").unwrap_or(22),
+                row.get::<Option<String>, _>("identity_file"),
+                row.get::<Option<String>, _>("proxy_jump"),
+                row.get::<String, _>("options_json")
+            ])
+            .to_string();
+            endpoints.entry(signature).or_default().push(id.clone());
         }
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        if let Some(machine) = row
+            .get::<Option<String>, _>("probed_machine_id")
+            .filter(|value| value.starts_with("digest:"))
+        {
+            clues
+                .entry(format!("{source}:{machine}"))
+                .or_default()
+                .push(id);
+        }
     }
+    let groups = [
+        (
+            "connection",
+            "Same source and connection settings",
+            endpoints,
+        ),
+        (
+            "device-clue",
+            "Possible same device, not a merge recommendation",
+            clues,
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(kind, label, items)| {
+        items
+            .into_values()
+            .filter(|ids| ids.len() > 1)
+            .map(move |ids| HostGroup {
+                key: format!("{kind}:{}", ids[0]),
+                label: label.into(),
+                host_ids: ids,
+            })
+    })
+    .collect::<Vec<_>>();
+    Json(serde_json::json!({"groups": groups})).into_response()
+}
+
+fn valid_connection(
+    alias: &str,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u16>,
+    identity: Option<&str>,
+    jump: Option<&str>,
+) -> bool {
+    crate::probe::safe_atom(alias)
+        && crate::probe::endpoint(host).is_some()
+        && user.is_none_or(crate::probe::safe_atom)
+        && port != Some(0)
+        && identity.is_none_or(ssh_import::safe_path)
+        && jump.is_none_or(ssh_import::safe_jump)
 }
 
 async fn merge_ssh_hosts(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<MergeHostsRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    if payload.ids.is_empty() {
+    let unique = payload.ids.iter().collect::<BTreeSet<_>>();
+    let fields = payload.merged;
+    let host = fields.host_name.as_deref().unwrap_or(&fields.alias);
+    if !(2..=100).contains(&unique.len())
+        || !valid_connection(
+            &fields.alias,
+            host,
+            fields.ssh_user.as_deref(),
+            fields.ssh_port,
+            fields.identity_file.as_deref(),
+            fields.proxy_jump.as_deref(),
+        )
+    {
         return error(
             StatusCode::BAD_REQUEST,
-            anyhow!("at least one host id is required"),
+            anyhow!("select at least two active entries and supply valid connection fields"),
         );
     }
-    let rows = match load_host_rows(&state.pool, &user.email, Some(&payload.ids)).await {
-        Ok(rows) => rows,
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    };
-    let mut tags = BTreeSet::new();
-    for row in &rows {
-        tags.extend(row_tags(row));
-        tags.insert(format!("alias:{}", row.get::<String, _>("alias")));
-        if let Some(probed_hostname) = row.get::<Option<String>, _>("probed_hostname") {
-            tags.insert(format!("alias:{probed_hostname}"));
-            tags.insert(format!("hostname:{probed_hostname}"));
+    let result = async {
+        let mut tx = state.pool.begin().await?;
+        let new_id = uuid::Uuid::new_v4().to_string();
+        // First write obtains SQLite's writer lock, so state checks and archive are serialized.
+        sqlx::query("INSERT INTO ssh_import_sources (id,owner_email,source_label,source_host,source_user,source_port,config_paths,key_dir)
+                     VALUES (?,?,'merged',?,'operator',22,'[]','')")
+            .bind(&new_id).bind(&user.email).bind(&new_id).execute(&mut *tx).await?;
+        for original in unique {
+            let changed = sqlx::query("UPDATE ssh_host_entries SET archived_at=CURRENT_TIMESTAMP WHERE id=? AND owner_email=? AND archived_at IS NULL")
+                .bind(original).bind(&user.email).execute(&mut *tx).await?.rows_affected();
+            if changed != 1 { return Ok::<_,anyhow::Error>(None); }
+            sqlx::query("INSERT INTO ssh_merge_members (owner_email,merged_id,original_id) VALUES (?,?,?)").bind(&user.email)
+                .bind(&new_id).bind(original).execute(&mut *tx).await?;
         }
-        if let Some(machine_id) = row.get::<Option<String>, _>("probed_machine_id") {
-            tags.insert(format!("machine-id:{machine_id}"));
-        }
+        sqlx::query("INSERT INTO ssh_host_entries
+            (id,owner_email,source_id,source_label,source_host,source_user,source_port,alias,host_name,ssh_user,ssh_port,identity_file,proxy_jump,options_json,tags_json)
+            VALUES (?,?,?,'merged','operator','operator',22,?,?,?,?,?,?,'[]','[\"merged\"]')")
+            .bind(&new_id).bind(&user.email).bind(&new_id).bind(&fields.alias).bind(host).bind(&fields.ssh_user)
+            .bind(fields.ssh_port.map(i64::from)).bind(&fields.identity_file).bind(&fields.proxy_jump)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(new_id))
+    }.await;
+    match result {
+        Ok(Some(id)) => Json(serde_json::json!({"status":"success","id":id})).into_response(),
+        Ok(None) => error(
+            StatusCode::NOT_FOUND,
+            anyhow!("selected entries must belong to the active inventory"),
+        ),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
-    if is_safe_ssh_alias(&payload.merged.alias) {
-        tags.insert(format!("alias:{}", payload.merged.alias.trim()));
-    }
-    tags.insert("merged".to_string());
-    let tags_json = serde_json::to_string(&tags.into_iter().collect::<Vec<_>>())
-        .unwrap_or_else(|_| "[]".to_string());
-    let merged_hostname = is_safe_ssh_alias(&payload.merged.alias).then(|| payload.merged.alias.trim().to_string());
-    for id in payload.ids {
-        if let Err(err) = sqlx::query(
-            "UPDATE ssh_host_entries
-             SET tags_json = ?, probed_hostname = COALESCE(?, probed_hostname), imported_at = CURRENT_TIMESTAMP
-             WHERE owner_email = ? AND id = ?",
-        )
-        .bind(&tags_json)
-        .bind(&merged_hostname)
-        .bind(&user.email)
-        .bind(id)
-        .execute(&state.pool)
-        .await
-        {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
-        }
-    }
-    Json(serde_json::json!({ "status": "success" })).into_response()
 }
 
 async fn archive_ssh_hosts(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<ArchiveHostsRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if payload.ids.is_empty() {
@@ -1569,7 +1651,7 @@ async fn archive_ssh_hosts(
         let sql = if payload.archived {
             "UPDATE ssh_host_entries SET archived_at = CURRENT_TIMESTAMP WHERE owner_email = ? AND id = ?"
         } else {
-            "UPDATE ssh_host_entries SET archived_at = NULL WHERE owner_email = ? AND id = ?"
+            "UPDATE ssh_host_entries SET archived_at = NULL WHERE owner_email = ? AND id = ? AND EXISTS (SELECT 1 FROM ssh_import_sources s WHERE s.id = ssh_host_entries.source_id AND s.owner_email = ssh_host_entries.owner_email)"
         };
         if let Err(err) = sqlx::query(sql)
             .bind(&user.email)
@@ -1585,14 +1667,30 @@ async fn archive_ssh_hosts(
 
 async fn create_ssh_host(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<CreateHostRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
+    if !valid_connection(
+        &payload.alias,
+        &payload.host_name,
+        payload.ssh_user.as_deref(),
+        payload.ssh_port,
+        payload.identity_file.as_deref(),
+        payload.proxy_jump.as_deref(),
+    ) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("invalid connection fields"),
+        );
+    }
     let source_label = payload.source_label.unwrap_or_else(|| "manual".to_string());
-    let source_id = format!("manual:{}:{source_label}", user.email);
+    if !crate::probe::safe_atom(&source_label) {
+        return error(StatusCode::BAD_REQUEST, anyhow!("invalid source label"));
+    }
+    let source_id = serde_json::json!(["manual", user.id, source_label]).to_string();
     let tags_json = "[\"manual\"]";
     if let Err(err) = sqlx::query(
         "INSERT OR IGNORE INTO ssh_import_sources (id, owner_email, source_label, source_host, source_user, source_port, config_paths, key_dir)
@@ -1632,16 +1730,31 @@ async fn create_ssh_host(
 
 async fn probe_ssh_hosts(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<HostActionRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    let rows = match load_host_rows(&state.pool, &user.email, payload.ids.as_deref()).await {
+    let Some(ids) = payload
+        .ids
+        .filter(|ids| !ids.is_empty() && ids.len() <= 100)
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("select 1–100 active inventory entries"),
+        );
+    };
+    let rows = match load_host_rows(&state.pool, &user.email, Some(&ids)).await {
         Ok(rows) => rows,
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
+    if rows.len() != ids.iter().collect::<BTreeSet<_>>().len() {
+        return error(
+            StatusCode::NOT_FOUND,
+            anyhow!("selected entries must belong to the active inventory"),
+        );
+    }
     let job_id = uuid::Uuid::new_v4().to_string();
     let job = ProbeJob {
         id: job_id.clone(),
@@ -1650,25 +1763,42 @@ async fn probe_ssh_hosts(
         completed: 0,
         success: 0,
         failed: 0,
+        partial: 0,
         status: "running".to_string(),
         message: None,
     };
-    state.probe_jobs.write().await.insert(job_id.clone(), job);
+    {
+        let mut jobs = state.probe_jobs.write().await;
+        if jobs
+            .values()
+            .any(|j| j.owner_email == user.email && j.status == "running")
+            || jobs.values().filter(|j| j.status == "running").count() >= 8
+        {
+            return error(StatusCode::TOO_MANY_REQUESTS, anyhow!("probe/import busy"));
+        }
+        jobs.retain(|_, j| j.owner_email != user.email || j.status == "running");
+        if jobs.len() >= 128 {
+            jobs.retain(|_, j| j.status == "running");
+        }
+        jobs.insert(job_id.clone(), job);
+    }
     let pool = state.pool.clone();
     let jobs = state.probe_jobs.clone();
     let owner_email = user.email.clone();
+    let authority = state.authority.clone();
     let spawned_job_id = job_id.clone();
     tokio::spawn(async move {
-        run_probe_job(pool, jobs, spawned_job_id, owner_email, rows).await;
+        run_probe_job(pool, jobs, spawned_job_id, owner_email, rows, authority).await;
     });
     Json(serde_json::json!({ "status": "started", "job_id": job_id })).into_response()
 }
 
 async fn probe_status(
     State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
     Query(query): Query<ProbeStatusQuery>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     let jobs = state.probe_jobs.read().await;
@@ -1688,94 +1818,211 @@ async fn run_probe_job(
     job_id: String,
     owner_email: String,
     rows: Vec<sqlx::sqlite::SqliteRow>,
+    authority: Authority,
 ) {
     for row in rows {
-        let id = row.get::<String, _>("id");
-        match probe_row(&row).await {
-            Ok((os_release, distro, probed_hostname, probed_machine_id)) => {
-                let mut tags = row_tags(&row);
-                let old_alias = row.get::<String, _>("alias");
-                tags.retain(|tag| tag != "cannot-login");
-                tags.insert("can-login".to_string());
-                if let Some(machine_id) = probed_machine_id.as_deref() {
-                    tags.insert(format!("machine-id:{machine_id}"));
+        let id: String = row.get("id");
+        let login = authority
+            .command(&row, "echo NETWARD_OK")
+            .await
+            .and_then(|output| {
+                if output.lines().any(|line| line.trim() == "NETWARD_OK") {
+                    Ok(())
+                } else {
+                    Err(anyhow!("connection_unverified"))
                 }
-                if let Some(distro) = distro.as_deref() {
-                    tags.insert(format!("distro:{distro}"));
-                    if distro == "openwrt" {
-                        tags.insert("openwrt".to_string());
-                        tags.insert("router".to_string());
-                    }
-                }
-                let authorized_keys =
-                    ssh_row_command(&row, "cat ~/.ssh/authorized_keys 2>/dev/null || true")
-                        .await
-                        .unwrap_or_default();
-                let _ = store_authorized_keys(&pool, &owner_email, &row, &authorized_keys).await;
-                let _ = collect_network_snapshot(&pool, &owner_email, &row).await;
-                let _ = collect_openvpn_inventory(&pool, &owner_email, &row).await;
-                if distro.as_deref() == Some("openwrt") {
-                    let _ = collect_openwrt_clients(&pool, &owner_email, &row).await;
-                }
-                let alias_update =
-                    choose_probed_alias(&pool, &owner_email, &row, probed_hostname.as_deref())
-                        .await
-                        .unwrap_or_else(|| old_alias.clone());
-                if alias_update != old_alias {
-                    tags.insert(format!("alias:{old_alias}"));
-                }
-                let _ = sqlx::query(
-                    "UPDATE ssh_host_entries SET alias = ?, tags_json = ?, last_success_at = CURRENT_TIMESTAMP, os_release = ?, distro = ?, probed_hostname = ?, probed_machine_id = ? WHERE owner_email = ? AND id = ?",
-                )
-                .bind(alias_update)
-                .bind(serde_json::to_string(&tags.into_iter().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".to_string()))
-                .bind(os_release)
-                .bind(distro)
-                .bind(probed_hostname)
-                .bind(probed_machine_id)
-                .bind(&owner_email)
-                .bind(id)
-                .execute(&pool)
-                .await;
-                update_probe_job(&jobs, &job_id, true).await;
+            });
+        let login_status = if login.is_ok() { "ok" } else { outcome(&login) };
+        let mut persisted = record_section(&pool, &owner_email, &id, "login", login_status, "ssh")
+            .await
+            .is_ok();
+        let mut tags = row_tags(&row);
+        tags.retain(|tag| tag != "cannot-login" && tag != "can-login");
+        if login.is_ok() {
+            tags.insert("can-login".into());
+        }
+        let mut partial = false;
+        if login.is_ok() {
+            let (platform, distro) = detect_platform(&authority, &row).await;
+            if platform == "openwrt" {
+                tags.insert("openwrt".into());
+                tags.insert("router".into());
             }
-            Err(_) => {
-                let mut tags = row_tags(&row);
-                tags.insert("cannot-login".to_string());
-                let _ = sqlx::query(
-                    "UPDATE ssh_host_entries SET tags_json = ?, last_failure_at = CURRENT_TIMESTAMP WHERE owner_email = ? AND id = ?",
-                )
-                .bind(serde_json::to_string(&tags.into_iter().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".to_string()))
-                .bind(&owner_email)
-                .bind(id)
-                .execute(&pool)
-                .await;
-                update_probe_job(&jobs, &job_id, false).await;
+            let hostname = if platform != "windows" {
+                authority
+                    .command(&row, "hostname -s")
+                    .await
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| crate::probe::safe_atom(value))
+            } else {
+                None
+            };
+            let machine = if matches!(platform, "linux" | "openwrt") {
+                authority
+                    .command(&row, "cat /etc/machine-id")
+                    .await
+                    .ok()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| {
+                        value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(|value| {
+                        format!(
+                            "digest:{}",
+                            content_version(&format!("{owner_email}\0{value}"))
+                        )
+                    })
+            } else {
+                None
+            };
+            let result = sqlx::query("UPDATE ssh_host_entries SET tags_json = ?, last_success_at = CURRENT_TIMESTAMP, distro = COALESCE(?, distro),
+                       probed_hostname = COALESCE(?,probed_hostname), probed_machine_id = COALESCE(?,probed_machine_id)
+                       WHERE owner_email = ? AND id = ?")
+                .bind(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into())).bind(distro.as_deref()).bind(hostname).bind(machine)
+                .bind(&owner_email).bind(&id).execute(&pool).await;
+            persisted &= result.is_ok();
+            let mut sections = Vec::new();
+            let network =
+                collect_network_snapshot(&pool, &owner_email, &row, &authority, platform).await;
+            sections.push(("network", outcome(&network), platform));
+            if matches!(platform, "linux" | "openwrt") {
+                let vpn = collect_openvpn_inventory(&pool, &owner_email, &row, &authority).await;
+                sections.push(("vpn", outcome(&vpn), "openvpn_allowlist"));
+            } else {
+                sections.push(("vpn", "unsupported", platform));
             }
+            if platform == "openwrt" {
+                let clients = collect_openwrt_clients(&pool, &owner_email, &row, &authority).await;
+                sections.push(("openwrt", outcome(&clients), "openwrt_leases_and_neighbors"));
+            } else {
+                sections.push(("openwrt", "not_applicable", platform));
+            }
+            if authority.profile(&row).is_some_and(|p| p.audit_keys) {
+                let key_result = match authority.command(&row, "if [ -r \"$HOME/.ssh/authorized_keys\" ]; then cat \"$HOME/.ssh/authorized_keys\"; elif [ -d \"$HOME/.ssh\" ] && [ -x \"$HOME/.ssh\" ] && [ ! -e \"$HOME/.ssh/authorized_keys\" ]; then exit 0; else exit 77; fi").await {
+                    Ok(content) => store_authorized_keys(&pool, &owner_email, &row, &content).await,
+                    Err(err) => Err(err),
+                };
+                sections.push(("keys", outcome(&key_result), "authorized_keys"));
+            } else {
+                sections.push(("keys", "not_requested", "authorized_keys"));
+            }
+            for (section, status, source) in sections {
+                partial |= !matches!(status, "ok" | "empty" | "not_requested" | "not_applicable");
+                persisted &= record_section(&pool, &owner_email, &id, section, status, source)
+                    .await
+                    .is_ok();
+            }
+        } else {
+            persisted &= sqlx::query("UPDATE ssh_host_entries SET tags_json = ?, last_failure_at = CURRENT_TIMESTAMP WHERE owner_email = ? AND id = ?")
+                .bind(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into())).bind(&owner_email).bind(&id).execute(&pool).await.is_ok();
+        }
+        update_probe_job(&jobs, &job_id, login.is_ok() && persisted, partial).await;
+    }
+    if let Some(job) = jobs.write().await.get_mut(&job_id) {
+        job.status = "finished".into();
+    }
+}
+
+fn outcome<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(err) => match err.to_string().as_str() {
+            "empty" => "empty",
+            "unsupported" => "unsupported",
+            "denied" => "denied",
+            "missing" => "missing",
+            "not_authorized" => "not_authorized",
+            "timeout" => "timeout",
+            "connection_unverified" => "connection_unverified",
+            "authentication_denied" => "authentication_denied",
+            "host_key_unverified" => "host_key_unverified",
+            "ssh_refused" => "ssh_refused",
+            _ => "error",
+        },
+    }
+}
+
+async fn record_section(
+    pool: &SqlitePool,
+    owner: &str,
+    host: &str,
+    section: &str,
+    status: &str,
+    source: &str,
+) -> Result<()> {
+    sqlx::query("INSERT INTO host_probe_sections (owner_email, host_entry_id, section, status, source, good_at)
+         VALUES (?,?,?,?,?,CASE WHEN ? IN ('ok','empty') THEN CURRENT_TIMESTAMP END)
+         ON CONFLICT(owner_email, host_entry_id, section) DO UPDATE SET status = excluded.status, source = excluded.source,
+         attempted_at = CURRENT_TIMESTAMP, good_at = COALESCE(excluded.good_at, host_probe_sections.good_at),
+         good_source = CASE WHEN excluded.good_at IS NOT NULL THEN excluded.source ELSE host_probe_sections.good_source END")
+        .bind(owner).bind(host).bind(section).bind(status).bind(source).bind(status).execute(pool).await?;
+    Ok(())
+}
+
+async fn detect_platform(
+    authority: &Authority,
+    row: &sqlx::sqlite::SqliteRow,
+) -> (&'static str, Option<String>) {
+    if let Ok(output) = authority.command(row, "uname -s").await {
+        match output.trim() {
+            "Darwin" => return ("macos", Some("macos".into())),
+            "Linux" => {
+                let distro = authority
+                    .command(row, "cat /etc/os-release")
+                    .await
+                    .ok()
+                    .and_then(|v| parse_os_release_id(&v))
+                    .filter(|distro| crate::probe::safe_atom(distro));
+                return (
+                    if distro.as_deref() == Some("openwrt") {
+                        "openwrt"
+                    } else {
+                        "linux"
+                    },
+                    distro.or(Some("linux".into())),
+                );
+            }
+            _ => {}
         }
     }
-    let mut guard = jobs.write().await;
-    if let Some(job) = guard.get_mut(&job_id) {
-        job.status = "finished".to_string();
+    if authority
+        .command(row, "cmd.exe /d /c ver")
+        .await
+        .is_ok_and(|v| v.contains("Microsoft Windows"))
+    {
+        return ("windows", Some("windows".into()));
     }
+    ("unknown", None)
 }
 
 async fn import_from_reachable_hosts(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
     Json(payload): Json<HostActionRequest>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
-    let rows = match load_host_rows(&state.pool, &user.email, payload.ids.as_deref()).await {
+    let Some(ids) = payload
+        .ids
+        .filter(|ids| !ids.is_empty() && ids.len() <= 100)
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("select 1–100 active inventory entries"),
+        );
+    };
+    let rows = match load_host_rows(&state.pool, &user.email, Some(&ids)).await {
         Ok(rows) => rows,
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
-    let rows = rows
-        .into_iter()
-        .filter(|row| row.get::<Option<String>, _>("last_success_at").is_some())
-        .collect::<Vec<_>>();
+    if rows.len() != ids.iter().collect::<BTreeSet<_>>().len() {
+        return error(
+            StatusCode::NOT_FOUND,
+            anyhow!("selected entries must belong to the active inventory"),
+        );
+    }
     let job_id = uuid::Uuid::new_v4().to_string();
     let job = ImportJob {
         id: job_id.clone(),
@@ -1784,25 +2031,43 @@ async fn import_from_reachable_hosts(
         completed: 0,
         imported: 0,
         failed: 0,
+        missing: 0,
+        outcomes: BTreeMap::new(),
         status: "running".to_string(),
         message: None,
     };
-    state.import_jobs.write().await.insert(job_id.clone(), job);
+    {
+        let mut jobs = state.import_jobs.write().await;
+        if jobs
+            .values()
+            .any(|j| j.owner_email == user.email && j.status == "running")
+            || jobs.values().filter(|j| j.status == "running").count() >= 8
+        {
+            return error(StatusCode::TOO_MANY_REQUESTS, anyhow!("probe/import busy"));
+        }
+        jobs.retain(|_, j| j.owner_email != user.email || j.status == "running");
+        if jobs.len() >= 128 {
+            jobs.retain(|_, j| j.status == "running");
+        }
+        jobs.insert(job_id.clone(), job);
+    }
     let pool = state.pool.clone();
     let jobs = state.import_jobs.clone();
     let owner_email = user.email.clone();
+    let authority = state.authority.clone();
     let spawned_job_id = job_id.clone();
     tokio::spawn(async move {
-        run_import_reachable_job(pool, jobs, spawned_job_id, owner_email, rows).await;
+        run_import_reachable_job(pool, jobs, spawned_job_id, owner_email, rows, authority).await;
     });
     Json(serde_json::json!({ "status": "started", "job_id": job_id })).into_response()
 }
 
 async fn import_reachable_status(
     State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
     Query(query): Query<ProbeStatusQuery>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     let jobs = state.import_jobs.read().await;
@@ -1822,86 +2087,58 @@ async fn run_import_reachable_job(
     job_id: String,
     owner_email: String,
     rows: Vec<sqlx::sqlite::SqliteRow>,
+    authority: Authority,
 ) {
     for row in rows {
-        let config_text = match ssh_row_command(&row, "cat ~/.ssh/config 2>/dev/null || true").await
+        let id: String = row.get("id");
+        if !authority.profile(&row).is_some_and(|p| p.import_config) {
+            update_import_job(&jobs, &job_id, &id, 0, "not_authorized").await;
+            continue;
+        }
+        let config_text = match authority.command(&row, "if [ -r \"$HOME/.ssh/config\" ]; then cat \"$HOME/.ssh/config\"; elif [ -d \"$HOME/.ssh\" ] && [ -x \"$HOME/.ssh\" ] && [ ! -e \"$HOME/.ssh/config\" ]; then exit 44; else exit 77; fi").await
         {
             Ok(text) => text,
-            Err(_) => {
-                update_import_job(&jobs, &job_id, 0, false).await;
+            Err(err) => {
+                update_import_job(&jobs, &job_id, &id, 0, outcome::<String>(&Err(err))).await;
                 continue;
             }
         };
-        let parent_alias = row.get::<String, _>("alias");
-        let source_id = uuid::Uuid::new_v4().to_string();
-        let source_host = row
-            .get::<Option<String>, _>("host_name")
-            .unwrap_or(parent_alias.clone());
-        let source_user = row
-            .get::<Option<String>, _>("ssh_user")
-            .unwrap_or_else(|| "root".to_string());
-        let source_port = row.get::<Option<i64>, _>("ssh_port").unwrap_or(22);
-        let source_label = format!("reachable:{parent_alias}");
-        let _ = sqlx::query(
-            "INSERT OR IGNORE INTO ssh_import_sources (id, owner_email, source_label, source_host, source_user, source_port, config_paths, key_dir)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&source_id)
-        .bind(&owner_email)
-        .bind(&source_label)
-        .bind(&source_host)
-        .bind(&source_user)
-        .bind(source_port)
-        .bind("[\"~/.ssh/config\"]")
-        .bind("~/.ssh")
-        .execute(&pool)
-        .await;
-
-        let _ = store_ssh_config_document(
-            &pool,
-            &owner_email,
-            "remote",
-            &source_label,
-            Some(&source_host),
-            Some(&source_user),
-            Some(source_port),
-            "~/.ssh/config",
-            &config_text,
-        )
-        .await;
-
-        let mut imported_for_host = 0;
-        for host in ssh_import::parse_ssh_config(&config_text) {
-            for alias in host.aliases {
-                if alias.contains('*') || alias.contains('?') {
-                    continue;
-                }
-                let _ = sqlx::query(
-                    "INSERT OR IGNORE INTO ssh_host_entries
-                     (id, owner_email, source_id, source_label, source_host, source_user, source_port, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, options_json, tags_json)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&owner_email)
-                .bind(&source_id)
-                .bind(&source_label)
-                .bind(&source_host)
-                .bind(&source_user)
-                .bind(source_port)
-                .bind(&alias)
-                .bind(ssh_import::parsed_option(&host.options, "hostname"))
-                .bind(ssh_import::parsed_option(&host.options, "user"))
-                .bind(ssh_import::parsed_option(&host.options, "port").and_then(|v| v.parse::<i64>().ok()))
-                .bind(ssh_import::parsed_option(&host.options, "identityfile"))
-                .bind(ssh_import::parsed_option(&host.options, "proxyjump"))
-                .bind(serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".to_string()))
-                .bind("[\"imported\",\"nested-import\"]")
-                .execute(&pool)
-                .await;
-                imported_for_host += 1;
-            }
+        let profile = authority.profile(&row).expect("checked above");
+        let label = format!("reachable:{id}");
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let legacy_label = format!("reachable:{}", row.get::<String,_>("alias"));
+            sqlx::query("UPDATE ssh_import_sources SET source_label=? WHERE owner_email=? AND source_label=? AND source_host=? AND source_user=? AND source_port=?
+                AND NOT EXISTS (SELECT 1 FROM ssh_import_sources active WHERE active.owner_email=? AND active.source_label=? AND active.source_host=? AND active.source_user=? AND active.source_port=?)")
+                .bind(&label).bind(&owner_email).bind(&legacy_label).bind(&profile.endpoint).bind(&profile.user).bind(i64::from(profile.port))
+                .bind(&owner_email).bind(&label).bind(&profile.endpoint).bind(&profile.user).bind(i64::from(profile.port))
+                .execute(&mut *tx).await?;
+            let source = ssh_import::Source {
+                owner: &owner_email,
+                label: &label,
+                host: &profile.endpoint,
+                user: &profile.user,
+                port: i64::from(profile.port),
+            };
+            let (_, count, _) = ssh_import::persist_documents(
+                &mut tx,
+                &source,
+                "remote",
+                &[("~/.ssh/config", config_text)],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(count)
         }
-        update_import_job(&jobs, &job_id, imported_for_host, true).await;
+        .await;
+        update_import_job(
+            &jobs,
+            &job_id,
+            &id,
+            result.as_ref().copied().unwrap_or(0),
+            outcome(&result),
+        )
+        .await;
     }
     let mut guard = jobs.write().await;
     if let Some(job) = guard.get_mut(&job_id) {
@@ -1911,9 +2148,9 @@ async fn run_import_reachable_job(
 
 async fn run_backup(
     State(state): State<AppState>,
-    Query(query): Query<AuthQuery>,
+    Extension(Principal(principal)): Extension<Principal>,
 ) -> impl IntoResponse {
-    let Some(user) = authenticated_user(&state, query.email).await else {
+    let Some(user) = principal else {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     };
     if user.role != "admin" {
@@ -1931,7 +2168,13 @@ async fn run_backup(
     }
 }
 
-async fn init_inventory(State(state): State<AppState>) -> impl IntoResponse {
+async fn init_inventory(
+    State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
+) -> impl IntoResponse {
+    if !principal.is_some_and(|user| user.role == "admin") {
+        return error(StatusCode::FORBIDDEN, anyhow!("admin role required"));
+    }
     let path = state.repo.join("inventory/netward.yaml");
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return StatusCode::OK.into_response();
@@ -1947,54 +2190,12 @@ async fn init_inventory(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn authenticated_user(state: &AppState, email: Option<String>) -> Option<User> {
-    let email = email.map(normalize_email).filter(|v| !v.is_empty())?;
-    let mut user = db::get_user(&state.pool, &email).await.ok().flatten()?;
-    user.role = role_for_email(state, &email);
-    Some(user)
-}
-
 fn role_for_email(state: &AppState, email: &str) -> String {
     if Some(email) == state.config.admin_email.as_deref() {
         "admin".to_string()
     } else {
         "user".to_string()
     }
-}
-
-async fn load_guest_summary_inventory(state: &AppState) -> Result<Inventory> {
-    let mut inventory = load_summary_inventory(state).await?;
-    let counts = sqlx::query(
-        "SELECT
-            (SELECT COUNT(DISTINCT source_label) FROM ssh_host_entries) AS networks,
-            (SELECT COUNT(*) FROM ssh_host_entries) AS hosts,
-            (SELECT COUNT(*) FROM ssh_key_inventory) + (SELECT COUNT(*) FROM user_ssh_keys) AS identities",
-    )
-    .fetch_one(&state.pool)
-    .await?;
-    let hosts = counts.get::<i64, _>("hosts");
-    if hosts > 0 {
-        inventory.networks = (0..counts.get::<i64, _>("networks"))
-            .map(|idx| crate::inventory::ManagedNetwork {
-                name: format!("managed-network-{}", idx + 1),
-                description: None,
-                tags: vec![],
-            })
-            .collect();
-        inventory.hosts = (0..hosts)
-            .map(|idx| crate::inventory::Host {
-                name: format!("host-{}", idx + 1),
-                ..Default::default()
-            })
-            .collect();
-        inventory.identities = (0..counts.get::<i64, _>("identities"))
-            .map(|idx| crate::inventory::SshIdentity {
-                name: format!("identity-{}", idx + 1),
-                ..Default::default()
-            })
-            .collect();
-    }
-    Ok(inventory)
 }
 
 async fn summary_extra(pool: &SqlitePool, owner_email: Option<&str>) -> Result<(i64, i64, i64)> {
@@ -2018,7 +2219,7 @@ async fn summary_extra(pool: &SqlitePool, owner_email: Option<&str>) -> Result<(
             SELECT COUNT(*) AS cnt
             FROM ssh_host_entries
             WHERE {owner_clause}archived_at IS NULL
-            GROUP BY {group_owner}COALESCE(host_name, alias), COALESCE(ssh_user, ''), COALESCE(ssh_port, 22)
+            GROUP BY {group_owner}source_id, LOWER(COALESCE(host_name, alias)), COALESCE(ssh_user, ''), COALESCE(ssh_port, 22), COALESCE(identity_file, ''), COALESCE(proxy_jump, ''), options_json
             HAVING COUNT(*) > 1
         )"
     );
@@ -2027,7 +2228,7 @@ async fn summary_extra(pool: &SqlitePool, owner_email: Option<&str>) -> Result<(
             SELECT 1
             FROM ssh_host_entries
             WHERE {owner_clause}archived_at IS NULL
-            GROUP BY {group_owner}COALESCE(host_name, alias), COALESCE(ssh_user, ''), COALESCE(ssh_port, 22)
+            GROUP BY {group_owner}source_id, LOWER(COALESCE(host_name, alias)), COALESCE(ssh_user, ''), COALESCE(ssh_port, 22), COALESCE(identity_file, ''), COALESCE(proxy_jump, ''), options_json
             HAVING COUNT(*) > 1
         )"
     );
@@ -2042,12 +2243,7 @@ async fn summary_extra(pool: &SqlitePool, owner_email: Option<&str>) -> Result<(
     Ok((archived_hosts, duplicate_hosts, merge_suggestions))
 }
 
-async fn user_count(pool: &SqlitePool) -> Result<i64> {
-    Ok(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
-        .fetch_one(pool)
-        .await?
-        .max(0))
-}
+#[derive(Debug)]
 
 struct AssistantResponse {
     reply: String,
@@ -2055,80 +2251,6 @@ struct AssistantResponse {
     duration_ms: u64,
     finish_reason: Option<String>,
     source: &'static str,
-}
-
-async fn assistant_reply(
-    state: &AppState,
-    email: Option<&str>,
-    guest_name: Option<&str>,
-    message: &str,
-) -> AssistantResponse {
-    let context = assistant_context(state, email).await;
-    if state.ai_client.enabled() {
-        let system_prompt = r#"You are Netward Assistant, a product assistant for Netward Manager.
-Scope: SSH inventory, OpenWrt/router discovery, network topology, VPN/OpenVPN visibility, SSH key and authorized_keys audit, config backup/restore, validation issues, and troubleshooting this system.
-Answer in the user's language. Be concise, practical, and operational. If the user asks for unrelated coding or general questions, briefly redirect to Netward tasks.
-Never invent private inventory facts beyond the provided context.
-FAQ:
-- missing_identity: An SSH Host references an IdentityFile/key that is not in this user's managed identity inventory. Common causes are importing ~/.ssh/config without the matching key, a stale duplicate host, or an alias/name such as "win-amd" being used where Netward expects an imported key path/name. Recommended actions: import the missing key, correct IdentityFile, generate a user key in Settings, or merge/archive stale duplicates."#;
-        let guest = guest_name
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("guest");
-        let user_prompt = format!(
-            "User: {}\nDisplay name for guest, if any: {}\n\nCurrent Netward context:\n{}\n\nQuestion:\n{}",
-            email.unwrap_or("guest"),
-            guest,
-            context,
-            message
-        );
-        match state.ai_client.chat(system_prompt, &user_prompt).await {
-            Ok(result) => {
-                return AssistantResponse {
-                    reply: result.content,
-                    total_tokens: result.total_tokens,
-                    duration_ms: result.duration_ms,
-                    finish_reason: result.finish_reason,
-                    source: "ai_model",
-                };
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "AI assistant backend failed, falling back to deterministic guidance: {err:#}"
-                );
-            }
-        }
-    }
-
-    AssistantResponse {
-        reply: deterministic_assistant_reply(email, message, &context),
-        total_tokens: 0,
-        duration_ms: 0,
-        finish_reason: Some("fallback".to_string()),
-        source: "fallback",
-    }
-}
-
-async fn assistant_context(state: &AppState, email: Option<&str>) -> String {
-    let user_label = email.unwrap_or("guest");
-    if let Some(email) = email {
-        match load_user_inventory(state, email, false).await {
-            Ok(inventory) => {
-                let validation = validate_inventory(&inventory);
-                format!(
-                    "{} has {} SSH hosts, {} routers, {} identities, {} VPN profiles, and {} validation issue(s).",
-                    user_label,
-                    inventory.hosts.len(),
-                    inventory.routers.len(),
-                    inventory.identities.len(),
-                    inventory.vpn_profiles.len(),
-                    validation.issues.len()
-                )
-            }
-            Err(_) => "Private inventory is not loaded yet.".to_string(),
-        }
-    } else {
-        "Guest mode: only aggregate/project-level guidance is available; private inventory details are hidden.".to_string()
-    }
 }
 
 fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &str) -> String {
@@ -2169,20 +2291,6 @@ fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &s
     )
 }
 
-async fn load_summary_inventory(state: &AppState) -> Result<Inventory> {
-    let path = state.repo.join("inventory/netward.yaml");
-    let content = tokio::fs::read_to_string(&path).await?;
-    let inventory: Inventory = serde_yaml::from_str(&content)?;
-    let json = serde_json::to_string(&inventory)?;
-    if let Err(err) =
-        db::store_inventory_snapshot(&state.pool, "", &path.to_string_lossy(), &content, &json)
-            .await
-    {
-        tracing::warn!("failed to store inventory snapshot: {err:#}");
-    }
-    Ok(inventory)
-}
-
 async fn load_user_inventory(
     state: &AppState,
     owner_email: &str,
@@ -2211,14 +2319,12 @@ async fn load_user_inventory(
         let source_label = row.get::<String, _>("source_label");
         let probed_hostname = row.get::<Option<String>, _>("probed_hostname");
         let probed_machine_id = row.get::<Option<String>, _>("probed_machine_id");
-        let options = ssh_options_from_json(
-            &row.get::<String, _>("options_json"),
-            &identity_file,
-            &row.get::<Option<String>, _>("proxy_jump"),
-        );
+        let options = crate::inventory::SshOptions::default();
         let mut tags = row_tags(&row).into_iter().collect::<Vec<_>>();
         if let Some(machine_id) = probed_machine_id.as_deref() {
-            tags.push(format!("machine-id:{machine_id}"));
+            if machine_id.starts_with("digest:") {
+                tags.push("device-clue-observed".into());
+            }
         }
         if let Some(hostname) = probed_hostname.as_deref() {
             tags.push(format!("hostname:{hostname}"));
@@ -2240,12 +2346,12 @@ async fn load_user_inventory(
         } else {
             ""
         };
-        let aliases = display_aliases_for_host(&alias, probed_hostname.as_deref(), &tags);
+        let aliases = vec![alias.clone()];
         inventory.hosts.push(crate::inventory::Host {
             name: row.get::<String, _>("id"),
             aliases,
-            host_name: row.get::<Option<String>, _>("host_name"),
-            network: Some(source_label.clone()),
+            host_name: Some(row.get::<Option<String>, _>("host_name").unwrap_or(alias)),
+            network: None,
             users: ssh_user
                 .map(|user| {
                     vec![crate::inventory::HostUser {
@@ -2366,20 +2472,6 @@ async fn load_user_inventory(
         });
     }
 
-    let network_names = inventory
-        .hosts
-        .iter()
-        .filter_map(|h| h.network.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    inventory.networks = network_names
-        .into_iter()
-        .map(|name| crate::inventory::ManagedNetwork {
-            name,
-            description: Some("Imported SSH source namespace".to_string()),
-            tags: vec!["imported".to_string()],
-        })
-        .collect();
-
     for host in &inventory.hosts {
         if host.tags.iter().any(|tag| tag == "openwrt") {
             let mut router_tags = host.tags.clone();
@@ -2411,19 +2503,6 @@ async fn load_user_inventory(
         }
     }
 
-    let content = serde_yaml::to_string(&inventory)?;
-    let json = serde_json::to_string(&inventory)?;
-    if let Err(err) = db::store_inventory_snapshot(
-        &state.pool,
-        owner_email,
-        "sqlite:ssh_import",
-        &content,
-        &json,
-    )
-    .await
-    {
-        tracing::warn!("failed to store user inventory snapshot: {err:#}");
-    }
     Ok(inventory)
 }
 
@@ -2448,7 +2527,8 @@ async fn trusted_host_count(
     public_key: &str,
 ) -> Result<usize> {
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT host_entry_id) FROM host_authorized_keys WHERE owner_email = ? AND public_key = ?",
+        "SELECT COUNT(DISTINCT host_entry_id) FROM host_authorized_keys k WHERE k.owner_email = ? AND k.revoked_at IS NULL AND k.public_key = ?
+         AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id=k.host_entry_id AND h.owner_email=k.owner_email AND h.archived_at IS NULL)",
     )
     .bind(owner_email)
     .bind(public_key)
@@ -2461,26 +2541,69 @@ async fn load_network_inventory(
     pool: &SqlitePool,
     owner_email: &str,
 ) -> Result<NetworkInventoryResponse> {
+    let mut tx = pool.begin().await?;
+    let host_rows = sqlx::query("SELECT id,alias,host_name,source_label,ssh_user,ssh_port,proxy_jump,distro,last_success_at,last_failure_at FROM ssh_host_entries WHERE owner_email = ? AND archived_at IS NULL ORDER BY alias,id")
+        .bind(owner_email).fetch_all(&mut *tx).await?;
+    let section_rows = sqlx::query("SELECT host_entry_id, section, status, source, attempted_at, good_at, good_source FROM host_probe_sections WHERE owner_email = ?")
+        .bind(owner_email).fetch_all(&mut *tx).await?;
+    let mut sections = BTreeMap::<String, BTreeMap<String, serde_json::Value>>::new();
+    for section in section_rows {
+        sections.entry(section.get("host_entry_id")).or_default().insert(section.get("section"), serde_json::json!({
+            "status": section.get::<String,_>("status"), "source": section.get::<String,_>("source"),
+            "attempted_at": section.get::<String,_>("attempted_at"), "good_at": section.get::<Option<String>,_>("good_at"),
+            "good_source": section.get::<Option<String>,_>("good_source"),
+        }));
+    }
+    let hosts = host_rows.into_iter().map(|row| {
+        let id: String = row.get("id");
+        let section_map = sections.remove(&id).unwrap_or_default();
+        let reachable = match section_map.get("login").and_then(|v| v["status"].as_str()) {
+            Some("ok" | "authentication_denied" | "host_key_unverified") => "ssh_responded",
+            Some("ssh_refused") => "connection_refused",
+            _ => "unknown",
+        };
+        serde_json::json!({
+            "id": id, "alias": row.get::<String,_>("alias"), "endpoint": row.get::<Option<String>,_>("host_name"),
+            "source_label": row.get::<String,_>("source_label"), "ssh_user": row.get::<Option<String>,_>("ssh_user"),
+            "ssh_port": row.get::<Option<i64>,_>("ssh_port"), "proxy_jump": row.get::<Option<String>,_>("proxy_jump"),
+            "platform": row.get::<Option<String>,_>("distro"), "last_success_at": row.get::<Option<String>,_>("last_success_at"),
+            "last_failure_at": row.get::<Option<String>,_>("last_failure_at"), "sections": section_map, "reachability": reachable,
+        })
+    }).collect();
     let rows = sqlx::query(
-        "SELECT host_entry_id, host_alias, interface_name, ip_cidr, mac_address, ip_family, network_cidr, gateway_ip, gateway_mac, address_source, interface_kind
-         FROM host_network_interfaces
-         WHERE owner_email = ? AND network_cidr IS NOT NULL
-         ORDER BY ip_family, network_cidr, gateway_ip, gateway_mac, host_alias, interface_name",
-    )
-    .bind(owner_email)
-    .fetch_all(pool)
-    .await?;
-
+        "SELECT i.host_entry_id, h.alias AS host_alias, i.interface_name, i.ip_cidr, i.mac_address, i.ip_family, i.network_cidr,
+         i.gateway_ip, i.gateway_mac, i.address_source, i.interface_kind, i.admin_up, i.link_state, i.captured_at
+         FROM host_network_interfaces i JOIN ssh_host_entries h ON h.id = i.host_entry_id AND h.owner_email = i.owner_email
+         WHERE i.owner_email = ? AND h.archived_at IS NULL ORDER BY h.alias, i.interface_name, i.ip_family, i.ip_cidr, i.id")
+        .bind(owner_email).fetch_all(&mut *tx).await?;
+    let mut interfaces = Vec::new();
     let mut networks: BTreeMap<String, DiscoveredNetwork> = BTreeMap::new();
     for row in rows {
-        let network_cidr = row.get::<String, _>("network_cidr");
+        let host = NetworkHost {
+            host_id: row.get("host_entry_id"),
+            host_alias: row.get("host_alias"),
+            captured_at: row.get("captured_at"),
+            network_cidr: row.get("network_cidr"),
+            interface_name: row.get("interface_name"),
+            ip_cidr: row.get("ip_cidr"),
+            mac_address: row.get("mac_address"),
+            address_source: row.get("address_source"),
+            interface_kind: row.get("interface_kind"),
+            admin_up: row.get("admin_up"),
+            link_state: row.get("link_state"),
+        };
+        interfaces.push(host.clone());
+        let Some(network_cidr) = host.network_cidr.clone() else {
+            continue;
+        };
         let ip_family = row
             .get::<Option<String>, _>("ip_family")
             .unwrap_or_else(|| "unknown".to_string());
         let gateway_ip = row.get::<Option<String>, _>("gateway_ip");
         let gateway_mac = row.get::<Option<String>, _>("gateway_mac");
         let key = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
+            host.host_id,
             ip_family,
             network_cidr,
             gateway_ip.as_deref().unwrap_or("-"),
@@ -2500,15 +2623,6 @@ async fn load_network_inventory(
                 interface_kinds: Vec::new(),
                 address_sources: Vec::new(),
             });
-        let host = NetworkHost {
-            host_id: row.get::<String, _>("host_entry_id"),
-            host_alias: row.get::<String, _>("host_alias"),
-            interface_name: row.get::<String, _>("interface_name"),
-            ip_cidr: row.get::<Option<String>, _>("ip_cidr"),
-            mac_address: row.get::<Option<String>, _>("mac_address"),
-            address_source: row.get::<Option<String>, _>("address_source"),
-            interface_kind: row.get::<Option<String>, _>("interface_kind"),
-        };
         if let Some(kind) = host.interface_kind.clone() {
             if !entry.interface_kinds.contains(&kind) {
                 entry.interface_kinds.push(kind);
@@ -2534,17 +2648,24 @@ async fn load_network_inventory(
     }
 
     let route_rows = sqlx::query(
-        "SELECT host_alias, interface_name, ip_family, destination, gateway_ip, gateway_mac, route_kind
-         FROM host_network_routes
-         WHERE owner_email = ?
-         ORDER BY host_alias, ip_family, destination",
+        "SELECT r.host_entry_id, h.alias AS host_alias, r.interface_name, r.ip_family, r.destination, r.gateway_ip, r.gateway_mac, r.route_kind, r.route_scope, r.metric, r.captured_at, r.table_name
+         FROM host_network_routes r JOIN ssh_host_entries h ON h.id = r.host_entry_id AND h.owner_email = r.owner_email
+         WHERE r.owner_email = ? AND h.archived_at IS NULL
+         ORDER BY host_alias, ip_family, destination, r.interface_name, r.gateway_ip, r.id",
     )
     .bind(owner_email)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let routes = route_rows
         .into_iter()
         .map(|row| DiscoveredRoute {
+            host_id: row.get("host_entry_id"),
+            captured_at: row.get("captured_at"),
+            route_scope: row.get("route_scope"),
+            table_name: row.get("table_name"),
+            metric: row
+                .get::<Option<i64>, _>("metric")
+                .and_then(|m| u32::try_from(m).ok()),
             host_alias: row.get::<String, _>("host_alias"),
             interface_name: row.get::<Option<String>, _>("interface_name"),
             ip_family: row.get::<String, _>("ip_family"),
@@ -2556,49 +2677,50 @@ async fn load_network_inventory(
         .collect();
 
     let vpn_rows = sqlx::query(
-        "SELECT host_alias, config_path, mode, enabled, status, proto, dev, remote, local_port, tunnel_network, routes_json, raw_config
-         FROM host_openvpn_configs
-         WHERE owner_email = ?
+        "SELECT host_entry_id, captured_at, host_alias, config_path, mode, status, proto, dev, local_port
+         FROM host_openvpn_configs o
+         WHERE owner_email = ? AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id = o.host_entry_id AND h.owner_email = o.owner_email AND h.archived_at IS NULL)
          ORDER BY host_alias, mode, config_path",
     )
     .bind(owner_email)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let vpns = vpn_rows
         .into_iter()
-        .map(|row| {
-            let routes_json = row
-                .get::<Option<String>, _>("routes_json")
-                .unwrap_or_else(|| "[]".to_string());
-            DiscoveredOpenVpn {
-                host_alias: row.get::<String, _>("host_alias"),
-                config_path: row.get::<String, _>("config_path"),
-                mode: row.get::<Option<String>, _>("mode"),
-                enabled: row.get::<Option<String>, _>("enabled"),
-                status: row.get::<Option<String>, _>("status"),
-                proto: row.get::<Option<String>, _>("proto"),
-                dev: row.get::<Option<String>, _>("dev"),
-                remote: row.get::<Option<String>, _>("remote"),
-                local_port: row.get::<Option<String>, _>("local_port"),
-                tunnel_network: row.get::<Option<String>, _>("tunnel_network"),
-                routes: serde_json::from_str(&routes_json).unwrap_or_default(),
-                raw_config: row.get::<String, _>("raw_config"),
-            }
+        .map(|row| DiscoveredOpenVpn {
+            host_id: row.get("host_entry_id"),
+            captured_at: row.get("captured_at"),
+            config_present: true,
+            tunnel_status: "unknown",
+            peer_status: "unknown",
+            route_status: "unknown",
+            host_alias: row.get::<String, _>("host_alias"),
+            config_path: row.get::<String, _>("config_path"),
+            mode: row.get::<Option<String>, _>("mode"),
+            status: row.get::<Option<String>, _>("status"),
+            proto: row.get::<Option<String>, _>("proto"),
+            dev: row.get::<Option<String>, _>("dev"),
+            local_port: row.get::<Option<String>, _>("local_port"),
         })
         .collect();
 
     let client_rows = sqlx::query(
-        "SELECT router_alias, source, ip_address, mac_address, hostname, interface_name, expires_at, raw_line
-         FROM router_clients
-         WHERE owner_email = ?
+        "SELECT router_entry_id, captured_at, router_alias, source, ip_address, mac_address, hostname, interface_name, expires_at, raw_line
+         FROM router_clients o
+         WHERE owner_email = ? AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id = o.router_entry_id AND h.owner_email = o.owner_email AND h.archived_at IS NULL)
          ORDER BY router_alias, source, hostname, ip_address, mac_address",
     )
     .bind(owner_email)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let router_clients = client_rows
         .into_iter()
         .map(|row| RouterClient {
+            router_id: row.get("router_entry_id"),
+            captured_at: row.get("captured_at"),
+            device_key: row
+                .get::<Option<String>, _>("mac_address")
+                .map(|mac| format!("{}:{mac}", row.get::<String, _>("router_entry_id"))),
             router_alias: row.get::<String, _>("router_alias"),
             source: row.get::<String, _>("source"),
             ip_address: row.get::<Option<String>, _>("ip_address"),
@@ -2611,17 +2733,19 @@ async fn load_network_inventory(
         .collect();
 
     let topology_rows = sqlx::query(
-        "SELECT router_alias, source, local_interface, remote_chassis, remote_port, mac_address, vlan_id, raw_line
-         FROM router_topology_observations
-         WHERE owner_email = ?
+        "SELECT router_entry_id, captured_at, router_alias, source, local_interface, remote_chassis, remote_port, mac_address, vlan_id, raw_line
+         FROM router_topology_observations o
+         WHERE owner_email = ? AND EXISTS (SELECT 1 FROM ssh_host_entries h WHERE h.id = o.router_entry_id AND h.owner_email = o.owner_email AND h.archived_at IS NULL)
          ORDER BY router_alias, source, local_interface, remote_chassis, remote_port",
     )
     .bind(owner_email)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let router_topology = topology_rows
         .into_iter()
         .map(|row| RouterTopologyObservation {
+            router_id: row.get("router_entry_id"),
+            captured_at: row.get("captured_at"),
             router_alias: row.get::<String, _>("router_alias"),
             source: row.get::<String, _>("source"),
             local_interface: row.get::<Option<String>, _>("local_interface"),
@@ -2633,263 +2757,19 @@ async fn load_network_inventory(
         })
         .collect();
 
-    Ok(NetworkInventoryResponse {
+    tx.commit().await?;
+    let mut report = NetworkInventoryResponse {
+        snapshot_version: String::new(),
+        hosts,
+        interfaces,
         networks,
         routes,
         vpns,
         router_clients,
         router_topology,
-    })
-}
-
-async fn load_config_backups(pool: &SqlitePool, owner_email: &str) -> Result<ConfigBackupResponse> {
-    let current_path = default_ssh_config_path();
-    let current = if tokio::fs::try_exists(&current_path).await.unwrap_or(false) {
-        let analysis = analyze_local_config_file(&current_path, "current").await?;
-        if let Err(err) =
-            store_local_config_document(pool, owner_email, &current_path, "current").await
-        {
-            tracing::warn!("failed to persist current ssh config analysis: {err:#}");
-        }
-        analysis
-    } else {
-        None
     };
-
-    let mut backups = Vec::new();
-    if let Some(dir) = current_path.parent() {
-        if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-            while let Some(entry) = entries.next_entry().await? {
-                let path = entry.path();
-                if is_allowed_ssh_config_backup(&path) {
-                    if let Ok(Some(analysis)) = analyze_local_config_file(&path, "backup").await {
-                        backups.push(analysis);
-                    }
-                }
-            }
-        }
-    }
-    backups.sort_by(|a, b| b.path.cmp(&a.path));
-
-    let rows = sqlx::query(
-        "SELECT id, source_label, source_host, path, host_count, issues_json, captured_at
-         FROM ssh_config_documents
-         WHERE owner_email = ? AND scope = 'remote'
-         ORDER BY captured_at DESC, source_label",
-    )
-    .bind(owner_email)
-    .fetch_all(pool)
-    .await?;
-    let remote_configs = rows
-        .into_iter()
-        .map(|row| SshConfigAnalysis {
-            id: row.get::<String, _>("id"),
-            path: row.get::<String, _>("path"),
-            source_label: row.get::<String, _>("source_label"),
-            source_host: row.get::<Option<String>, _>("source_host"),
-            captured_at: row.get::<Option<String>, _>("captured_at"),
-            host_count: row.get::<i64, _>("host_count").max(0) as usize,
-            issues: serde_json::from_str(
-                &row.get::<Option<String>, _>("issues_json")
-                    .unwrap_or_else(|| "[]".to_string()),
-            )
-            .unwrap_or_default(),
-        })
-        .collect();
-
-    Ok(ConfigBackupResponse {
-        current,
-        backups,
-        remote_configs,
-    })
-}
-
-async fn backup_current_ssh_config(
-    pool: &SqlitePool,
-    owner_email: &str,
-    label: &str,
-) -> Result<Option<SshConfigAnalysis>> {
-    let target = default_ssh_config_path();
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        tokio::fs::write(
-            &target,
-            "# Netward Manager baseline: no previous ~/.ssh/config existed when backup was requested.\n",
-        )
-        .await?;
-    }
-    let now = chrono::Utc::now();
-    let stamp = format!(
-        "{}{:09}",
-        now.format("%Y%m%d%H%M%S"),
-        now.timestamp_subsec_nanos()
-    );
-    let backup = target.with_file_name(format!("config-{stamp}"));
-    tokio::fs::copy(&target, &backup).await?;
-    let analysis = analyze_local_config_file(&backup, label).await?;
-    if let Err(err) = store_local_config_document(pool, owner_email, &backup, label).await {
-        tracing::warn!("backup file was created but analysis persistence failed: {err:#}");
-    }
-    Ok(analysis)
-}
-
-async fn store_local_config_document(
-    pool: &SqlitePool,
-    owner_email: &str,
-    path: &Path,
-    label: &str,
-) -> Result<Option<SshConfigAnalysis>> {
-    let content = match tokio::fs::read_to_string(path).await {
-        Ok(content) => content,
-        Err(_) => return Ok(None),
-    };
-    let path_text = path.to_string_lossy().to_string();
-    store_ssh_config_document(
-        pool,
-        owner_email,
-        "local",
-        label,
-        None,
-        None,
-        None,
-        &path_text,
-        &content,
-    )
-    .await
-    .map(Some)
-}
-
-async fn analyze_local_config_file(path: &Path, label: &str) -> Result<Option<SshConfigAnalysis>> {
-    let content = match tokio::fs::read_to_string(path).await {
-        Ok(content) => content,
-        Err(_) => return Ok(None),
-    };
-    let path_text = path.to_string_lossy().to_string();
-    let (host_count, issues) = analyze_ssh_config_text(&content);
-    Ok(Some(SshConfigAnalysis {
-        id: path_text.clone(),
-        path: path_text,
-        source_label: label.to_string(),
-        source_host: None,
-        captured_at: None,
-        host_count,
-        issues,
-    }))
-}
-
-async fn store_ssh_config_document(
-    pool: &SqlitePool,
-    owner_email: &str,
-    scope: &str,
-    source_label: &str,
-    source_host: Option<&str>,
-    source_user: Option<&str>,
-    source_port: Option<i64>,
-    path: &str,
-    content: &str,
-) -> Result<SshConfigAnalysis> {
-    let (host_count, issues) = analyze_ssh_config_text(content);
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO ssh_config_documents (id, owner_email, scope, source_label, source_host, source_user, source_port, path, content, host_count, issues_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner_email, scope, source_label, path) DO UPDATE SET source_host = excluded.source_host, source_user = excluded.source_user, source_port = excluded.source_port, content = excluded.content, host_count = excluded.host_count, issues_json = excluded.issues_json, captured_at = CURRENT_TIMESTAMP",
-    )
-    .bind(&id)
-    .bind(owner_email)
-    .bind(scope)
-    .bind(source_label)
-    .bind(source_host)
-    .bind(source_user)
-    .bind(source_port)
-    .bind(path)
-    .bind(content)
-    .bind(host_count as i64)
-    .bind(serde_json::to_string(&issues).unwrap_or_else(|_| "[]".to_string()))
-    .execute(pool)
-    .await?;
-    Ok(SshConfigAnalysis {
-        id,
-        path: path.to_string(),
-        source_label: source_label.to_string(),
-        source_host: source_host.map(str::to_string),
-        captured_at: None,
-        host_count,
-        issues,
-    })
-}
-
-fn analyze_ssh_config_text(content: &str) -> (usize, Vec<ConfigIssue>) {
-    let hosts = ssh_import::parse_ssh_config(content);
-    let mut issues = Vec::new();
-    let mut aliases = BTreeMap::<String, String>::new();
-    for host in &hosts {
-        let label = host.aliases.first().cloned().unwrap_or_default();
-        if host
-            .aliases
-            .iter()
-            .any(|alias| alias.contains('*') || alias.contains('?'))
-        {
-            issues.push(ConfigIssue {
-                severity: "warning".to_string(),
-                code: "wildcard_alias".to_string(),
-                message: format!("Host block '{}' uses wildcard aliases", label),
-            });
-        }
-        if ssh_import::parsed_option(&host.options, "hostname").is_none() {
-            issues.push(ConfigIssue {
-                severity: "warning".to_string(),
-                code: "missing_hostname".to_string(),
-                message: format!("Host block '{}' has no HostName", label),
-            });
-        }
-        if matches!(
-            ssh_import::parsed_option(&host.options, "stricthostkeychecking"),
-            Some("no" | "false" | "off")
-        ) {
-            issues.push(ConfigIssue {
-                severity: "warning".to_string(),
-                code: "unsafe_host_key_checking".to_string(),
-                message: format!("Host block '{}' disables strict host key checking", label),
-            });
-        }
-        for alias in &host.aliases {
-            if let Some(existing) = aliases.insert(alias.clone(), label.clone()) {
-                issues.push(ConfigIssue {
-                    severity: "error".to_string(),
-                    code: "duplicate_alias".to_string(),
-                    message: format!(
-                        "SSH alias '{}' is duplicated in '{}' and '{}'",
-                        alias, existing, label
-                    ),
-                });
-            }
-        }
-    }
-    (
-        hosts.iter().map(|host| host.aliases.len().max(1)).sum(),
-        issues,
-    )
-}
-
-fn default_ssh_config_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ssh")
-        .join("config")
-}
-
-fn is_allowed_ssh_config_backup(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    let suffix = file_name.strip_prefix("config-").unwrap_or_default();
-    !suffix.is_empty()
-        && suffix.chars().all(|ch| ch.is_ascii_digit())
-        && path.parent() == default_ssh_config_path().parent()
+    report.snapshot_version = content_version(&serde_json::to_string(&report)?);
+    Ok(report)
 }
 
 fn identity_name_from_path(path: &str) -> String {
@@ -2905,7 +2785,7 @@ async fn load_host_rows(
     owner_email: &str,
     ids: Option<&[String]>,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>> {
-    let base = "SELECT id, source_id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, probed_hostname, probed_machine_id, archived_at FROM ssh_host_entries WHERE owner_email = ?";
+    let base = "SELECT id, owner_email, source_id, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, source_label, source_host, source_user, source_port, options_json, tags_json, last_success_at, last_failure_at, os_release, distro, probed_hostname, probed_machine_id, archived_at FROM ssh_host_entries WHERE owner_email = ?";
     if let Some(ids) = ids {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -2914,7 +2794,7 @@ async fn load_host_rows(
             .take(ids.len())
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("{base} AND id IN ({placeholders}) ORDER BY source_label, alias");
+        let sql = format!("{base} AND archived_at IS NULL AND id IN ({placeholders}) ORDER BY source_label, alias");
         let mut query = sqlx::query(&sql).bind(owner_email.to_string());
         for id in ids {
             query = query.bind(id);
@@ -2940,274 +2820,6 @@ fn row_tags(row: &sqlx::sqlite::SqliteRow) -> BTreeSet<String> {
         .collect()
 }
 
-fn ssh_options_from_json(
-    raw: &str,
-    identity_file: &Option<String>,
-    proxy_jump: &Option<String>,
-) -> crate::inventory::SshOptions {
-    let mut options = crate::inventory::SshOptions::default();
-    let raw_options = parse_raw_ssh_options(raw);
-    for option in &raw_options {
-        match option.key.to_ascii_lowercase().as_str() {
-            "identitiesonly" => options.identities_only = parse_ssh_bool(&option.value),
-            "forwardagent" => options.forward_agent = parse_ssh_bool(&option.value),
-            "localforward" => options.local_forward.push(option.value.clone()),
-            "remoteforward" => options.remote_forward.push(option.value.clone()),
-            "serveraliveinterval" => {
-                options.server_alive_interval = option.value.parse::<u16>().ok()
-            }
-            "stricthostkeychecking" => options.strict_host_key_checking = Some(option.value.clone()),
-            "userknownhostsfile" => options.user_known_hosts_file = Some(option.value.clone()),
-            _ => {}
-        }
-    }
-    options.raw_options = raw_options
-        .into_iter()
-        .filter(|option| {
-            let key = option.key.to_ascii_lowercase();
-            !matches!(
-                key.as_str(),
-                "hostname"
-                    | "user"
-                    | "port"
-                    | "identitiesonly"
-                    | "forwardagent"
-                    | "localforward"
-                    | "remoteforward"
-                    | "serveraliveinterval"
-                    | "stricthostkeychecking"
-                    | "userknownhostsfile"
-            )
-                && !(key == "identityfile" && identity_file.is_some())
-                && !(key == "proxyjump" && proxy_jump.is_some())
-        })
-        .collect();
-    options
-}
-
-fn parse_raw_ssh_options(raw: &str) -> Vec<crate::inventory::SshRawOption> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    match value {
-        serde_json::Value::Array(items) => items
-            .into_iter()
-            .filter_map(|item| {
-                Some(crate::inventory::SshRawOption {
-                    key: item.get("key")?.as_str()?.to_string(),
-                    value: item.get("value")?.as_str()?.to_string(),
-                })
-            })
-            .collect(),
-        serde_json::Value::Object(map) => map
-            .into_iter()
-            .filter_map(|(key, value)| {
-                Some(crate::inventory::SshRawOption {
-                    key,
-                    value: value.as_str()?.to_string(),
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn parse_ssh_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "yes" | "true" | "on" => Some(true),
-        "no" | "false" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn ipv4_subnet_key(host: &str) -> String {
-    let parts = host.split('.').collect::<Vec<_>>();
-    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
-        format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2])
-    } else if host.is_empty() {
-        "unknown".to_string()
-    } else {
-        "non-ip-or-dns".to_string()
-    }
-}
-
-fn ssh_host_identity_key(host_name: &str, alias: &str) -> String {
-    let value = if host_name.trim().is_empty() {
-        alias
-    } else {
-        host_name
-    };
-    let normalized = value
-        .trim()
-        .trim_start_matches("ssh://")
-        .trim_matches(['[', ']'])
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if normalized.is_empty() {
-        "unknown".to_string()
-    } else {
-        normalized
-    }
-}
-
-async fn probe_row(
-    row: &sqlx::sqlite::SqliteRow,
-) -> Result<(String, Option<String>, Option<String>, Option<String>)> {
-    let output = ssh_row_command(row, "cat /etc/os-release 2>/dev/null || uname -a").await?;
-    let distro = parse_os_release_id(&output);
-    let hostname_output = ssh_row_command(
-        row,
-        "(uci -q get system.@system[0].hostname 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null) | head -n 1",
-    )
-    .await
-    .unwrap_or_default();
-    let probed_hostname = normalize_probed_hostname(&hostname_output);
-    let machine_id_output = ssh_row_command(
-        row,
-        "(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null) | head -n 1",
-    )
-    .await
-    .unwrap_or_default();
-    let probed_machine_id = normalize_machine_id(&machine_id_output);
-    Ok((output, distro, probed_hostname, probed_machine_id))
-}
-
-async fn choose_probed_alias(
-    pool: &SqlitePool,
-    owner_email: &str,
-    row: &sqlx::sqlite::SqliteRow,
-    probed_hostname: Option<&str>,
-) -> Option<String> {
-    let hostname = probed_hostname?.trim();
-    if !is_safe_ssh_alias(hostname) {
-        return None;
-    }
-    let id = row.get::<String, _>("id");
-    let source_id = match row.try_get::<String, _>("source_id") {
-        Ok(source_id) => source_id,
-        Err(_) => sqlx::query_scalar::<_, String>(
-            "SELECT source_id FROM ssh_host_entries WHERE owner_email = ? AND id = ?",
-        )
-        .bind(owner_email)
-        .bind(&id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()?,
-    };
-    let existing = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT id FROM ssh_host_entries WHERE owner_email = ? AND source_id = ? AND alias = ? AND id != ? LIMIT 1",
-    )
-    .bind(owner_email)
-    .bind(source_id)
-    .bind(hostname)
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-    if existing.is_some() {
-        None
-    } else {
-        Some(hostname.to_string())
-    }
-}
-
-fn normalize_probed_hostname(output: &str) -> Option<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| is_safe_ssh_alias(line))
-        .map(str::to_string)
-}
-
-fn normalize_machine_id(output: &str) -> Option<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| {
-            !line.is_empty()
-                && line.len() <= 128
-                && line
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        })
-        .map(str::to_string)
-}
-
-fn display_aliases_for_host(
-    alias: &str,
-    probed_hostname: Option<&str>,
-    tags: &[String],
-) -> Vec<String> {
-    let mut aliases = Vec::new();
-    if let Some(hostname) = probed_hostname {
-        aliases.push(hostname.to_string());
-    }
-    aliases.push(alias.to_string());
-    aliases.extend(
-        tags.iter()
-            .filter_map(|tag| tag.strip_prefix("alias:").map(str::to_string)),
-    );
-    let mut seen = BTreeSet::new();
-    aliases
-        .into_iter()
-        .filter(|alias| seen.insert(alias.clone()))
-        .collect()
-}
-
-fn is_safe_ssh_alias(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-}
-
-async fn ssh_row_command(row: &sqlx::sqlite::SqliteRow, remote_command: &str) -> Result<String> {
-    let alias = row.get::<String, _>("alias");
-    let host = row.get::<Option<String>, _>("host_name").unwrap_or(alias);
-    let user = row.get::<Option<String>, _>("ssh_user");
-    let port = row.get::<Option<i64>, _>("ssh_port").unwrap_or(22);
-    let identity_file = row.get::<Option<String>, _>("identity_file");
-    let proxy_jump = row.get::<Option<String>, _>("proxy_jump");
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-p")
-        .arg(port.to_string());
-    if let Some(identity_file) = identity_file {
-        cmd.arg("-i").arg(identity_file);
-    }
-    if let Some(proxy_jump) = proxy_jump {
-        if !proxy_jump.trim().is_empty() {
-            cmd.arg("-J").arg(proxy_jump);
-        }
-    }
-    let target = if let Some(user) = user {
-        format!("{user}@{host}")
-    } else {
-        host
-    };
-    let output = cmd.arg(target).arg(remote_command).output().await?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "ssh failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
 fn parse_os_release_id(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(value) = line.strip_prefix("ID=") {
@@ -3223,118 +2835,96 @@ async fn store_authorized_keys(
     row: &sqlx::sqlite::SqliteRow,
     content: &str,
 ) -> Result<()> {
-    let host_entry_id = row.get::<String, _>("id");
-    let host_alias = row.get::<String, _>("alias");
-    let ssh_user = row.get::<Option<String>, _>("ssh_user");
+    let mut keys = Vec::new();
     for line in content
         .lines()
         .map(str::trim)
-        .filter(|line| line.starts_with("ssh-"))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
-        let mut parts = line.split_whitespace();
-        let Some(key_type) = parts.next() else {
-            continue;
-        };
-        let Some(blob) = parts.next() else { continue };
-        let comment = parts.collect::<Vec<_>>().join(" ");
-        let public_key = format!("{key_type} {blob}");
-        sqlx::query(
-            "INSERT INTO host_authorized_keys (id, owner_email, host_entry_id, host_alias, ssh_user, public_key, key_type, comment, fingerprint)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_email, host_entry_id, public_key) DO UPDATE SET comment = excluded.comment, fingerprint = excluded.fingerprint, imported_at = CURRENT_TIMESTAMP",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(owner_email)
-        .bind(&host_entry_id)
-        .bind(&host_alias)
-        .bind(&ssh_user)
-        .bind(&public_key)
-        .bind(key_type)
-        .bind(if comment.is_empty() { None } else { Some(comment) })
-        .bind(simple_fingerprint(&public_key))
-        .execute(pool)
-        .await?;
+        keys.push(
+            ssh_import::parse_authorized_key(line)
+                .ok_or_else(|| anyhow!("invalid authorized keys snapshot"))?,
+        );
     }
-    Ok(())
+    let host_id: String = row.get("id");
+    let host_alias: String = row.get("alias");
+    let ssh_user: Option<String> = row.get("ssh_user");
+    let mut tx = pool.begin().await?;
+    let current = serde_json::to_string(&keys.iter().map(|(_, key, _)| key).collect::<Vec<_>>())?;
+    sqlx::query("INSERT INTO host_key_revocations (id, owner_email, host_entry_id, fingerprint)
+        SELECT lower(hex(randomblob(16))),owner_email,host_entry_id,fingerprint FROM host_authorized_keys
+        WHERE owner_email=? AND host_entry_id=? AND revoked_at IS NULL
+        AND public_key NOT IN (SELECT value FROM json_each(?))")
+        .bind(owner_email).bind(&host_id).bind(&current).execute(&mut *tx).await?;
+    sqlx::query("UPDATE host_authorized_keys SET revoked_at = CURRENT_TIMESTAMP WHERE owner_email = ? AND host_entry_id = ?
+        AND revoked_at IS NULL AND public_key NOT IN (SELECT value FROM json_each(?))")
+        .bind(owner_email).bind(&host_id).bind(&current).execute(&mut *tx).await?;
+    let empty = keys.is_empty();
+    for (kind, key, print) in keys {
+        sqlx::query("INSERT INTO host_authorized_keys (id,owner_email,host_entry_id,host_alias,ssh_user,public_key,key_type,fingerprint)
+                     VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,host_entry_id,public_key) DO UPDATE
+                     SET revoked_at = NULL, comment = NULL, fingerprint = excluded.fingerprint, imported_at = CURRENT_TIMESTAMP")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(owner_email).bind(&host_id).bind(&host_alias)
+            .bind(&ssh_user).bind(key).bind(kind).bind(print).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    if empty {
+        Err(anyhow!("empty"))
+    } else {
+        Ok(())
+    }
 }
 
 async fn collect_network_snapshot(
     pool: &SqlitePool,
     owner_email: &str,
     row: &sqlx::sqlite::SqliteRow,
+    authority: &Authority,
+    platform: &str,
 ) -> Result<()> {
-    let ip_addr = ssh_row_command(
-        row,
-        "ip addr 2>/dev/null || ifconfig -a 2>/dev/null || true",
-    )
-    .await
-    .unwrap_or_default();
-    let ip_route = ssh_row_command(
-        row,
-        "(ip route 2>/dev/null; ip -6 route 2>/dev/null) || route -n 2>/dev/null || true",
-    )
-    .await
-    .unwrap_or_default();
-    let arp = ssh_row_command(row, "arp -an 2>/dev/null || ip neigh 2>/dev/null || true")
-        .await
-        .unwrap_or_default();
-    let bridge_fdb = ssh_row_command(
-        row,
-        "bridge fdb show 2>/dev/null || for b in $(ls /sys/class/net 2>/dev/null | grep '^br'); do brctl showmacs \"$b\" 2>/dev/null; done || true",
-    )
-    .await
-    .unwrap_or_default();
-    let bridge_vlan = ssh_row_command(
-        row,
-        "(bridge vlan show 2>/dev/null; ip -d link show 2>/dev/null; uci show network 2>/dev/null | grep -E 'vlan|device|ifname|ports' || true; swconfig dev switch0 show 2>/dev/null || true) || true",
-    )
-    .await
-    .unwrap_or_default();
-    let lldp = ssh_row_command(
-        row,
-        "(lldpcli -f keyvalue show neighbors 2>/dev/null || lldpctl 2>/dev/null || true)",
-    )
-    .await
-    .unwrap_or_default();
+    let (addr, v4, v6, neigh) = match platform {
+        "linux" | "openwrt" => (
+            "command -v ip >/dev/null || exit 69; ip address",
+            "ip -4 -o route show table all 2>/dev/null || ip -4 route show table all",
+            "ip -6 -o route show table all 2>/dev/null || ip -6 route show table all",
+            "ip neigh show",
+        ),
+        "macos" => (
+            "ifconfig -a",
+            "netstat -rn -f inet",
+            "netstat -rn -f inet6",
+            "arp -an",
+        ),
+        _ => return Err(anyhow!("unsupported")),
+    };
+    let ip_addr = authority.command(row, addr).await?;
+    let ipv4 = authority.command(row, v4).await?;
+    let ipv6 = authority.command(row, v6).await?;
+    let arp = authority.command(row, neigh).await.unwrap_or_default();
+    let (interfaces, routes) = parse_network(platform, &ip_addr, &ipv4, &ipv6)?;
+    let mut tx = pool.begin().await?;
     let host_entry_id = row.get::<String, _>("id");
     let host_alias = row.get::<String, _>("alias");
-    sqlx::query(
-        "INSERT INTO host_network_snapshots (id, owner_email, host_entry_id, host_alias, ip_addr_output, ip_route_output, arp_output, bridge_fdb_output, bridge_vlan_output, lldp_output)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(owner_email)
-    .bind(&host_entry_id)
-    .bind(&host_alias)
-    .bind(&ip_addr)
-    .bind(&ip_route)
-    .bind(&arp)
-    .bind(&bridge_fdb)
-    .bind(&bridge_vlan)
-    .bind(&lldp)
-    .execute(pool)
-    .await?;
-
     sqlx::query("DELETE FROM host_network_interfaces WHERE owner_email = ? AND host_entry_id = ?")
         .bind(owner_email)
         .bind(&host_entry_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM host_network_routes WHERE owner_email = ? AND host_entry_id = ?")
         .bind(owner_email)
         .bind(&host_entry_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
     let arp_entries = parse_gateway_macs(&arp);
-    let mut routes = parse_default_routes(&ip_route);
+    let mut routes = routes;
     for route in &mut routes {
         if let Some(gateway_ip) = route.gateway_ip.as_deref() {
             route.gateway_mac = arp_entries.get(gateway_ip).cloned();
         }
         sqlx::query(
-            "INSERT INTO host_network_routes (id, owner_email, host_entry_id, host_alias, interface_name, ip_family, destination, gateway_ip, gateway_mac, route_kind, raw_line)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO host_network_routes (id, owner_email, host_entry_id, host_alias, interface_name, ip_family, destination, gateway_ip, gateway_mac, route_kind, raw_line, route_scope, metric, table_name)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(owner_email)
@@ -3347,18 +2937,31 @@ async fn collect_network_snapshot(
         .bind(&route.gateway_mac)
         .bind(&route.route_kind)
         .bind(&route.raw_line)
-        .execute(pool)
+        .bind(&route.route_scope)
+        .bind(route.metric.map(i64::from))
+        .bind(&route.table_name)
+        .execute(&mut *tx)
         .await?;
     }
 
-    for iface in parse_ip_addr_interfaces(&ip_addr) {
-        let matching_route = routes.iter().find(|route| {
-            route.ip_family == iface.ip_family.clone().unwrap_or_default()
-                && route.interface_name.as_deref() == Some(iface.interface_name.as_str())
-        });
+    for iface in interfaces {
+        let candidates = routes
+            .iter()
+            .filter(|route| {
+                route.destination == "default"
+                    && route.ip_family == iface.ip_family.clone().unwrap_or_default()
+                    && route.interface_name.as_deref() == Some(iface.interface_name.as_str())
+            })
+            .collect::<Vec<_>>();
+        // Multiple scoped/default candidates remain separate in the route table.
+        let matching_route = if candidates.len() == 1 {
+            candidates.first().copied()
+        } else {
+            None
+        };
         sqlx::query(
-            "INSERT INTO host_network_interfaces (id, owner_email, host_entry_id, host_alias, interface_name, ip_cidr, mac_address, ip_family, network_cidr, gateway_ip, gateway_mac, address_source, interface_kind)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO host_network_interfaces (id, owner_email, host_entry_id, host_alias, interface_name, ip_cidr, mac_address, ip_family, network_cidr, gateway_ip, gateway_mac, address_source, interface_kind, admin_up, link_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(owner_email)
@@ -3373,9 +2976,12 @@ async fn collect_network_snapshot(
         .bind(matching_route.and_then(|route| route.gateway_mac.clone()))
         .bind(&iface.address_source)
         .bind(&iface.interface_kind)
-        .execute(pool)
+        .bind(iface.admin_up)
+        .bind(&iface.link_state)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -3383,22 +2989,24 @@ async fn collect_openvpn_inventory(
     pool: &SqlitePool,
     owner_email: &str,
     row: &sqlx::sqlite::SqliteRow,
+    authority: &Authority,
 ) -> Result<()> {
-    let output = ssh_row_command(row, OPENVPN_DISCOVERY_COMMAND)
-        .await
-        .unwrap_or_default();
+    let output = authority.command(row, OPENVPN_DISCOVERY_COMMAND).await?;
+    let configs = parse_openvpn_inventory(&output)?;
+    let mut tx = pool.begin().await?;
     let host_entry_id = row.get::<String, _>("id");
     let host_alias = row.get::<String, _>("alias");
     sqlx::query("DELETE FROM host_openvpn_configs WHERE owner_email = ? AND host_entry_id = ?")
         .bind(owner_email)
         .bind(&host_entry_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    for config in parse_openvpn_inventory(&output) {
+    let empty = configs.is_empty();
+    for config in configs {
         sqlx::query(
-            "INSERT INTO host_openvpn_configs (id, owner_email, host_entry_id, host_alias, config_path, mode, enabled, status, proto, dev, remote, local_port, tunnel_network, routes_json, raw_config)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_email, host_entry_id, config_path) DO UPDATE SET mode = excluded.mode, enabled = excluded.enabled, status = excluded.status, proto = excluded.proto, dev = excluded.dev, remote = excluded.remote, local_port = excluded.local_port, tunnel_network = excluded.tunnel_network, routes_json = excluded.routes_json, raw_config = excluded.raw_config, captured_at = CURRENT_TIMESTAMP",
+            "INSERT INTO host_openvpn_configs
+          (id,owner_email,host_entry_id,host_alias,config_path,mode,status,proto,dev,local_port)
+          VALUES (?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(owner_email)
@@ -3406,44 +3014,52 @@ async fn collect_openvpn_inventory(
         .bind(&host_alias)
         .bind(&config.config_path)
         .bind(&config.mode)
-        .bind(&config.enabled)
         .bind(&config.status)
         .bind(&config.proto)
         .bind(&config.dev)
-        .bind(&config.remote)
         .bind(&config.local_port)
-        .bind(&config.tunnel_network)
-        .bind(serde_json::to_string(&config.routes).unwrap_or_else(|_| "[]".to_string()))
-        .bind(&config.raw_config)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
-    Ok(())
+    tx.commit().await?;
+    if empty {
+        Err(anyhow!("empty"))
+    } else {
+        Ok(())
+    }
 }
 
 async fn collect_openwrt_clients(
     pool: &SqlitePool,
     owner_email: &str,
     row: &sqlx::sqlite::SqliteRow,
+    authority: &Authority,
 ) -> Result<()> {
-    let output = ssh_row_command(row, OPENWRT_CLIENT_DISCOVERY_COMMAND)
-        .await
-        .unwrap_or_default();
+    let output = authority
+        .command(row, OPENWRT_CLIENT_DISCOVERY_COMMAND)
+        .await?;
+    let body = output
+        .strip_suffix("__NETWARD_COMPLETE__\n")
+        .ok_or_else(|| anyhow!("incomplete OpenWrt observation"))?;
+    let clients = parse_openwrt_clients(body);
+    let topology = parse_openwrt_topology_observations(body);
+    let empty = clients.is_empty() && topology.is_empty();
+    let mut tx = pool.begin().await?;
     let router_entry_id = row.get::<String, _>("id");
     let router_alias = row.get::<String, _>("alias");
     sqlx::query("DELETE FROM router_clients WHERE owner_email = ? AND router_entry_id = ?")
         .bind(owner_email)
         .bind(&router_entry_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query(
         "DELETE FROM router_topology_observations WHERE owner_email = ? AND router_entry_id = ?",
     )
     .bind(owner_email)
     .bind(&router_entry_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    for client in parse_openwrt_clients(&output) {
+    for client in clients {
         sqlx::query(
             "INSERT INTO router_clients (id, owner_email, router_entry_id, router_alias, source, ip_address, mac_address, hostname, interface_name, expires_at, raw_line)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3460,10 +3076,10 @@ async fn collect_openwrt_clients(
         .bind(&client.interface_name)
         .bind(&client.expires_at)
         .bind(&client.raw_line)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
-    for observation in parse_openwrt_topology_observations(&output) {
+    for observation in topology {
         sqlx::query(
             "INSERT INTO router_topology_observations (id, owner_email, router_entry_id, router_alias, source, local_interface, remote_chassis, remote_port, mac_address, vlan_id, raw_line)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3479,83 +3095,148 @@ async fn collect_openwrt_clients(
         .bind(&observation.mac_address)
         .bind(&observation.vlan_id)
         .bind(&observation.raw_line)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
-    Ok(())
+    tx.commit().await?;
+    if empty {
+        Err(anyhow!("empty"))
+    } else {
+        Ok(())
+    }
 }
 
+// Emit only typed enums and numeric ports, never configuration text, paths or process arguments.
 const OPENVPN_DISCOVERY_COMMAND: &str = r#"
-set +e
+set -e
+command -v awk >/dev/null 2>&1 || exit 69
 for f in /etc/openvpn/*.conf /etc/openvpn/server/*.conf /etc/openvpn/client/*.conf; do
-  [ -f "$f" ] || continue
-  echo "__NETWARD_OPENVPN_FILE__ $f"
-  sed -E 's/^([[:space:]]*(auth-user-pass|askpass|secret|key|pkcs12|cert|ca|tls-auth|tls-crypt|crl-verify)[[:space:]]+).*/\1<redacted>/I; s/(<key>|<cert>|<ca>|<tls-auth>|<tls-crypt>).*$/\1<redacted>/I' "$f" 2>/dev/null
+  [ -e "$f" ] || continue
+  [ -f "$f" ] && [ -r "$f" ] || exit 77
+  echo INSTANCE
+  awk '
+    /^[[:space:]]*<\// { if ($1 == "</" section ">") section = ""; next }
+    section != "" { next }
+    /^[[:space:]]*<[[:alnum:]_-]+>/ { section=$1; sub(/^</,"",section); sub(/>$/,"",section); next }
+    $1 == "client" && NF == 1 { print "mode client" }
+    ($1 == "server" || $1 == "server-ipv6") { print "mode server" }
+    $1 == "proto" && $2 ~ /^(udp|udp4|udp6|tcp|tcp4|tcp6|tcp-client|tcp-server)$/ { print "proto " $2 }
+    ($1 == "port" || $1 == "lport") && $2 ~ /^[0-9]+$/ && $2 > 0 && $2 < 65536 { printf "port %d\n", $2 }
+    $1 == "dev" && $2 ~ /^(tun|tap)[0-9]*$/ { print "dev " substr($2,1,3) }
+    END { if (section != "") exit 65 }
+  ' "$f" 2>/dev/null || exit 65
+  name=${f##*/}
+  name=${name%.conf}
+  service=unknown
+  case "$name" in
+    ''|*[!a-zA-Z0-9_-]*) ;;
+    *)
+      case "$f" in
+        /etc/openvpn/client/*) unit="openvpn-client@$name.service" ;;
+        /etc/openvpn/server/*) unit="openvpn-server@$name.service" ;;
+        *) unit="openvpn@$name.service" ;;
+      esac
+      if command -v systemctl >/dev/null 2>&1; then
+        state=$(systemctl show --property=LoadState --property=ActiveState "$unit" 2>/dev/null) || state=
+        case "$state" in
+          *LoadState=loaded*)
+            service=$(printf '%s\n' "$state" | sed -n 's/^ActiveState=//p') ;;
+        esac
+      fi
+      ;;
+  esac
+  case "$service" in active|inactive|failed|activating|deactivating) ;; *) service=unknown ;; esac
+  printf 'service %s\n' "$service"
 done
-if [ -f /etc/config/openvpn ]; then
-  echo "__NETWARD_OPENVPN_FILE__ /etc/config/openvpn"
-  sed -E "s/(option[[:space:]]+(secret|key|pkcs12|cert|ca|tls_auth|tls_crypt|auth_user_pass)[[:space:]]+).*/\1'<redacted>'/I" /etc/config/openvpn 2>/dev/null
+if [ -e /etc/config/openvpn ]; then
+  [ -f /etc/config/openvpn ] && [ -r /etc/config/openvpn ] || exit 77
+  echo INSTANCE_UCI
 fi
-echo "__NETWARD_OPENVPN_STATUS__"
-(ps w 2>/dev/null || ps 2>/dev/null) | grep '[o]penvpn' || true
-systemctl is-active 'openvpn*' 2>/dev/null || true
-"/usr/sbin/service" openvpn status 2>/dev/null || true
+echo COMPLETE
 "#;
 
 const OPENWRT_CLIENT_DISCOVERY_COMMAND: &str = r#"
-set +e
+set -e
+command -v ip >/dev/null 2>&1 || exit 69
 echo "__NETWARD_DHCP_LEASES__"
-cat /tmp/dhcp.leases 2>/dev/null || true
+[ -e /tmp/dhcp.leases ] || exit 69
+[ -r /tmp/dhcp.leases ] || exit 77
+cat /tmp/dhcp.leases
 echo "__NETWARD_ODHCPD_LEASES__"
-cat /tmp/hosts/odhcpd 2>/dev/null || true
-cat /tmp/odhcpd/dhcp.leases 2>/dev/null || true
+for f in /tmp/hosts/odhcpd /tmp/odhcpd/dhcp.leases; do
+  [ -e "$f" ] || continue
+  [ -r "$f" ] || exit 77
+  cat "$f"
+done
 echo "__NETWARD_NEIGH__"
-ip neigh show 2>/dev/null || arp -an 2>/dev/null || true
-echo "__NETWARD_BRIDGE_FDB__"
-bridge fdb show 2>/dev/null || for b in $(ls /sys/class/net 2>/dev/null | grep '^br'); do brctl showmacs "$b" 2>/dev/null; done || true
-echo "__NETWARD_BRIDGE_VLAN__"
-bridge vlan show 2>/dev/null || true
-echo "__NETWARD_IP_LINK_DETAIL__"
-ip -d link show 2>/dev/null || true
-echo "__NETWARD_UCI_NETWORK__"
-uci show network 2>/dev/null | grep -E 'vlan|device|ifname|ports|vid|proto' || true
-echo "__NETWARD_SWITCH__"
-swconfig dev switch0 show 2>/dev/null || true
-echo "__NETWARD_LLDP__"
-lldpcli -f keyvalue show neighbors 2>/dev/null || lldpctl 2>/dev/null || true
+ip neigh show
+if command -v bridge >/dev/null 2>&1; then
+  echo "__NETWARD_BRIDGE_FDB__"
+  bridge fdb show
+  echo "__NETWARD_BRIDGE_VLAN__"
+  bridge vlan show
+fi
+echo "__NETWARD_COMPLETE__"
 "#;
 
-fn parse_openvpn_inventory(output: &str) -> Vec<ParsedOpenVpn> {
-    let (config_output, status_output) = output
-        .split_once("__NETWARD_OPENVPN_STATUS__")
-        .unwrap_or((output, ""));
-    let mut configs = Vec::new();
-    let mut current_path: Option<String> = None;
-    let mut current_lines: Vec<String> = Vec::new();
-
-    for line in config_output.lines() {
-        if let Some(path) = line.strip_prefix("__NETWARD_OPENVPN_FILE__ ") {
-            if let Some(path) = current_path.take() {
-                configs.extend(parse_openvpn_config_blob(
-                    &path,
-                    &current_lines.join("\n"),
-                    status_output,
-                ));
-                current_lines.clear();
+fn parse_openvpn_inventory(output: &str) -> Result<Vec<ParsedOpenVpn>> {
+    let mut rows: Vec<ParsedOpenVpn> = Vec::new();
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        match line {
+            "COMPLETE" if lines.peek().is_none() => return Ok(rows),
+            "INSTANCE" | "INSTANCE_UCI" => rows.push(ParsedOpenVpn {
+                config_path: format!(
+                    "{} #{}",
+                    if line == "INSTANCE_UCI" {
+                        "OpenWrt UCI (presence only)"
+                    } else {
+                        "OpenVPN config"
+                    },
+                    rows.len() + 1
+                ),
+                mode: None,
+                status: Some("unknown".into()),
+                proto: None,
+                dev: None,
+                local_port: None,
+            }),
+            _ => {
+                let row = rows
+                    .last_mut()
+                    .ok_or_else(|| anyhow!("invalid VPN inventory"))?;
+                let (key, value) = line
+                    .split_once(' ')
+                    .ok_or_else(|| anyhow!("invalid VPN inventory"))?;
+                match (key, value) {
+                    ("mode", "server" | "client") => row.mode = Some(value.into()),
+                    (
+                        "proto",
+                        "udp" | "udp4" | "udp6" | "tcp" | "tcp4" | "tcp6" | "tcp-client"
+                        | "tcp-server",
+                    ) => row.proto = Some(value.into()),
+                    ("dev", "tun" | "tap") => row.dev = Some(value.into()),
+                    (
+                        "service",
+                        "active" | "inactive" | "failed" | "activating" | "deactivating"
+                        | "unknown",
+                    ) => row.status = Some(value.into()),
+                    ("port", value) => {
+                        row.local_port = Some(
+                            value
+                                .parse::<u16>()
+                                .ok()
+                                .filter(|v| *v > 0)
+                                .ok_or_else(|| anyhow!("invalid VPN port"))?
+                                .to_string(),
+                        )
+                    }
+                    _ => return Err(anyhow!("invalid VPN inventory")),
+                }
             }
-            current_path = Some(path.trim().to_string());
-        } else if current_path.is_some() {
-            current_lines.push(line.to_string());
         }
     }
-    if let Some(path) = current_path {
-        configs.extend(parse_openvpn_config_blob(
-            &path,
-            &current_lines.join("\n"),
-            status_output,
-        ));
-    }
-    configs
+    Err(anyhow!("incomplete VPN inventory"))
 }
 
 fn parse_openwrt_clients(output: &str) -> Vec<ParsedRouterClient> {
@@ -3923,162 +3604,18 @@ fn unix_expiry_to_text(value: &str) -> Option<String> {
     chrono::DateTime::from_timestamp(timestamp, 0).map(|dt| dt.to_rfc3339())
 }
 
-fn parse_openvpn_config_blob(
-    config_path: &str,
-    raw_config: &str,
-    status_output: &str,
-) -> Vec<ParsedOpenVpn> {
-    if config_path == "/etc/config/openvpn" {
-        let mut sections = Vec::new();
-        let mut section_name = "openvpn".to_string();
-        let mut lines = Vec::new();
-        for line in raw_config.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("config openvpn") {
-                if !lines.is_empty() {
-                    sections.push(parse_single_openvpn_config(
-                        &format!("{config_path}:{section_name}"),
-                        &lines.join("\n"),
-                        status_output,
-                    ));
-                    lines.clear();
-                }
-                section_name = trimmed
-                    .split_whitespace()
-                    .nth(2)
-                    .map(clean_openvpn_value)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "openvpn".to_string());
-            }
-            lines.push(line.to_string());
-        }
-        if !lines.is_empty() {
-            sections.push(parse_single_openvpn_config(
-                &format!("{config_path}:{section_name}"),
-                &lines.join("\n"),
-                status_output,
-            ));
-        }
-        sections
-    } else {
-        vec![parse_single_openvpn_config(
-            config_path,
-            raw_config,
-            status_output,
-        )]
-    }
-}
-
-fn parse_single_openvpn_config(
-    config_path: &str,
-    raw_config: &str,
-    status_output: &str,
-) -> ParsedOpenVpn {
-    let mut proto = None;
-    let mut dev = None;
-    let mut remote = None;
-    let mut local_port = None;
-    let mut tunnel_network = None;
-    let mut routes = Vec::new();
-    let mut enabled = None;
-    let mut mode = None;
-
-    for raw_line in raw_config.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        if parts.is_empty() {
-            continue;
-        }
-        if parts.first() == Some(&"option") {
-            let key = parts.get(1).copied().unwrap_or_default();
-            let value = parts.get(2).map(|v| clean_openvpn_value(v));
-            match key {
-                "enabled" => enabled = value,
-                "client" if value.as_deref() == Some("1") => mode = Some("client".to_string()),
-                "remote" => remote = value,
-                "proto" => proto = value,
-                "dev" => dev = value,
-                "port" | "lport" => local_port = value,
-                "server" | "server_ipv6" | "ifconfig" => {
-                    tunnel_network = value;
-                    mode.get_or_insert_with(|| "server".to_string());
-                }
-                "route" | "route_ipv6" | "push" => {
-                    if let Some(value) = value {
-                        routes.push(value);
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        match parts[0] {
-            "client" => mode = Some("client".to_string()),
-            "server" | "server-ipv6" | "ifconfig-pool" => {
-                mode.get_or_insert_with(|| "server".to_string());
-                tunnel_network = Some(parts.iter().skip(1).copied().collect::<Vec<_>>().join(" "));
-            }
-            "remote" => {
-                mode.get_or_insert_with(|| "client".to_string());
-                remote = Some(parts.iter().skip(1).copied().collect::<Vec<_>>().join(" "));
-            }
-            "proto" => proto = parts.get(1).map(|v| (*v).to_string()),
-            "dev" => dev = parts.get(1).map(|v| (*v).to_string()),
-            "port" | "lport" => local_port = parts.get(1).map(|v| (*v).to_string()),
-            "route" | "route-ipv6" | "push" => {
-                routes.push(parts.iter().skip(1).copied().collect::<Vec<_>>().join(" "));
-            }
-            _ => {}
-        }
-    }
-
-    ParsedOpenVpn {
-        config_path: config_path.to_string(),
-        mode,
-        enabled,
-        status: Some(openvpn_status(config_path, status_output)),
-        proto,
-        dev,
-        remote,
-        local_port,
-        tunnel_network,
-        routes,
-        raw_config: raw_config.to_string(),
-    }
-}
-
-fn clean_openvpn_value(value: &str) -> String {
-    value
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim_end_matches(';')
-        .to_string()
-}
-
-fn openvpn_status(config_path: &str, status_output: &str) -> String {
-    let needle = config_path
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or(config_path)
-        .trim_end_matches(".conf");
-    let lower = status_output.to_ascii_lowercase();
-    if !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
-        "running".to_string()
-    } else if lower.contains("active") || lower.contains("openvpn") {
-        "detected".to_string()
-    } else {
-        "unknown".to_string()
-    }
-}
-
-async fn update_probe_job(jobs: &Arc<RwLock<BTreeMap<String, ProbeJob>>>, job_id: &str, ok: bool) {
+async fn update_probe_job(
+    jobs: &Arc<RwLock<BTreeMap<String, ProbeJob>>>,
+    job_id: &str,
+    ok: bool,
+    partial: bool,
+) {
     let mut guard = jobs.write().await;
     if let Some(job) = guard.get_mut(job_id) {
         job.completed += 1;
-        if ok {
+        if ok && partial {
+            job.partial += 1;
+        } else if ok {
             job.success += 1;
         } else {
             job.failed += 1;
@@ -4089,111 +3626,304 @@ async fn update_probe_job(jobs: &Arc<RwLock<BTreeMap<String, ProbeJob>>>, job_id
 async fn update_import_job(
     jobs: &Arc<RwLock<BTreeMap<String, ImportJob>>>,
     job_id: &str,
+    entry_id: &str,
     imported_count: usize,
-    ok: bool,
+    status: &str,
 ) {
     let mut guard = jobs.write().await;
     if let Some(job) = guard.get_mut(job_id) {
         job.completed += 1;
         job.imported += imported_count;
-        if !ok {
+        job.outcomes.insert(entry_id.into(), status.into());
+        if status == "missing" {
+            job.missing += 1;
+        } else if status != "ok" {
             job.failed += 1;
         }
     }
 }
 
-fn parse_ip_addr_interfaces(output: &str) -> Vec<ParsedInterface> {
+fn parse_network(
+    platform: &str,
+    interfaces: &str,
+    ipv4: &str,
+    ipv6: &str,
+) -> Result<(Vec<ParsedInterface>, Vec<ParsedRoute>)> {
+    let macos = match platform {
+        "macos" => true,
+        "linux" | "openwrt" => false,
+        _ => return Err(anyhow!("unsupported")),
+    };
+    let interfaces = parse_interfaces(interfaces, macos)?;
+    if macos
+        && [ipv4, ipv6]
+            .iter()
+            .any(|out| !out.lines().any(|line| line.starts_with("Destination")))
+    {
+        return Err(anyhow!("unsupported"));
+    }
+    let mut routes = Vec::new();
+    for (family, output) in [("ipv4", ipv4), ("ipv6", ipv6)] {
+        let parsed = parse_route_table(output, family, macos);
+        if !macos && !output.trim().is_empty() && parsed.is_empty() {
+            return Err(anyhow!("unsupported"));
+        }
+        routes.extend(parsed);
+    }
+    Ok((interfaces, routes))
+}
+
+fn parse_interfaces(output: &str, macos: bool) -> Result<Vec<ParsedInterface>> {
     let mut result = Vec::new();
-    let mut current_iface: Option<String> = None;
-    let mut current_mac: Option<String> = None;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some((idx, rest)) = trimmed.split_once(": ") {
-            if idx.chars().all(|c| c.is_ascii_digit()) {
-                current_iface = rest.split(':').next().map(|v| v.to_string());
-                current_mac = None;
+    let mut current: Option<ParsedInterface> = None;
+    let mut addresses = Vec::<(String, String, String)>::new();
+    fn flush(
+        result: &mut Vec<ParsedInterface>,
+        current: &mut Option<ParsedInterface>,
+        addresses: &mut Vec<(String, String, String)>,
+    ) {
+        if let Some(iface) = current.take() {
+            if addresses.is_empty() {
+                result.push(iface);
+                return;
             }
-        }
-        if let Some(mac) = trimmed
-            .strip_prefix("link/")
-            .and_then(|v| v.split_whitespace().nth(1))
-        {
-            current_mac = Some(mac.to_string());
-        }
-        if let Some(ip) = trimmed
-            .strip_prefix("inet ")
-            .and_then(|v| v.split_whitespace().next())
-        {
-            if let Some(iface) = current_iface.clone() {
+            for (ip, family, source) in addresses.drain(..) {
                 result.push(ParsedInterface {
-                    interface_kind: Some(interface_kind(&iface)),
-                    address_source: Some(address_source(trimmed)),
-                    network_cidr: network_cidr(ip),
-                    ip_family: Some("ipv4".to_string()),
-                    interface_name: iface,
-                    ip_cidr: Some(ip.to_string()),
-                    mac_address: current_mac.clone(),
-                });
-            }
-        }
-        if let Some(ip) = trimmed
-            .strip_prefix("inet6 ")
-            .and_then(|v| v.split_whitespace().next())
-        {
-            if let Some(iface) = current_iface.clone() {
-                result.push(ParsedInterface {
-                    interface_kind: Some(interface_kind(&iface)),
-                    address_source: Some(address_source(trimmed)),
-                    network_cidr: network_cidr(ip),
-                    ip_family: Some("ipv6".to_string()),
-                    interface_name: iface,
-                    ip_cidr: Some(ip.to_string()),
-                    mac_address: current_mac.clone(),
+                    network_cidr: network_cidr(&ip),
+                    ip_cidr: Some(ip),
+                    ip_family: Some(family),
+                    address_source: Some(source),
+                    ..iface.clone()
                 });
             }
         }
     }
-    result
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let header = if macos {
+            line.split_once(": flags=").map(|(name, _)| name)
+        } else {
+            line.split_once(": ")
+                .filter(|(index, _)| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(_, rest)| rest.split(':').next())
+                .map(|name| name.split('@').next().unwrap_or(name))
+        };
+        if let Some(name) = header {
+            flush(&mut result, &mut current, &mut addresses);
+            let flags = line
+                .split_once('<')
+                .and_then(|(_, v)| v.split_once('>'))
+                .map(|(v, _)| v);
+            let link_state = if macos {
+                None
+            } else {
+                match token_after(&line.split_whitespace().collect::<Vec<_>>(), "state") {
+                    Some("UP") => Some("active".into()),
+                    Some("DOWN") => Some("inactive".into()),
+                    _ => None,
+                }
+            };
+            current = Some(ParsedInterface {
+                interface_name: name.into(),
+                interface_kind: Some(interface_kind(name)),
+                ip_cidr: None,
+                mac_address: None,
+                ip_family: None,
+                network_cidr: None,
+                address_source: None,
+                admin_up: flags.map(|flags| flags.split(',').any(|flag| flag == "UP")),
+                link_state,
+            });
+            continue;
+        }
+        let Some(iface) = current.as_mut() else {
+            continue;
+        };
+        let parts = trimmed.split_whitespace().collect::<Vec<_>>();
+        match parts.first().copied() {
+            Some("ether" | "link/ether") => {
+                iface.mac_address = parts
+                    .get(1)
+                    .filter(|mac| looks_like_mac(mac))
+                    .map(|mac| (*mac).to_string())
+            }
+            Some("status:") if macos => {
+                iface.link_state = parts
+                    .get(1)
+                    .filter(|state| matches!(**state, "active" | "inactive"))
+                    .map(|state| (*state).to_string())
+            }
+            Some("inet" | "inet6") => {
+                let family = if parts[0] == "inet" { "ipv4" } else { "ipv6" };
+                let mut ip = parts
+                    .get(1)
+                    .ok_or_else(|| anyhow!("unsupported"))?
+                    .split('%')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if macos {
+                    let prefix = if family == "ipv4" {
+                        token_after(&parts, "netmask")
+                            .and_then(|mask| mask.strip_prefix("0x"))
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .filter(|mask| mask.trailing_zeros() + mask.count_ones() == 32)
+                            .map(u32::count_ones)
+                    } else {
+                        token_after(&parts, "prefixlen").and_then(|value| value.parse().ok())
+                    };
+                    ip = format!("{ip}/{}", prefix.ok_or_else(|| anyhow!("unsupported"))?);
+                }
+                if network_cidr(&ip).is_none() {
+                    return Err(anyhow!("unsupported"));
+                }
+                addresses.push((
+                    ip,
+                    family.into(),
+                    if macos {
+                        "unknown".into()
+                    } else {
+                        address_source(trimmed)
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut result, &mut current, &mut addresses);
+    if result.is_empty() {
+        return Err(anyhow!("unsupported"));
+    }
+    Ok(result)
 }
 
-fn parse_default_routes(output: &str) -> Vec<ParsedRoute> {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("default ") || line.starts_with("default\t"))
-        .map(|line| {
-            let parts = line.split_whitespace().collect::<Vec<_>>();
-            let gateway_ip = token_after(&parts, "via").map(str::to_string);
-            let interface_name = token_after(&parts, "dev").map(str::to_string);
-            let ip_family = gateway_ip
-                .as_deref()
-                .and_then(|ip| ip.parse::<IpAddr>().ok())
-                .map(|ip| {
-                    if ip.is_ipv4() {
-                        "ipv4".to_string()
-                    } else {
-                        "ipv6".to_string()
-                    }
-                })
-                .unwrap_or_else(|| {
-                    if line.contains(" proto ra") || line.contains(" metric ") && line.contains(':')
-                    {
-                        "ipv6".to_string()
-                    } else {
-                        "ipv4".to_string()
-                    }
-                });
-            ParsedRoute {
-                interface_name: interface_name.clone(),
-                ip_family,
-                destination: "default".to_string(),
-                gateway_ip,
-                gateway_mac: None,
-                route_kind: interface_name.as_deref().map(interface_kind),
-                raw_line: line.to_string(),
+fn linux_route_lines(output: &str) -> Vec<String> {
+    let mut combined = Vec::<String>::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.starts_with("nexthop ") {
+            if let Some(previous) = combined.last_mut() {
+                previous.push(' ');
+                previous.push_str(line);
+            }
+        } else if !line.is_empty() {
+            combined.push(line.into());
+        }
+    }
+    combined
+        .into_iter()
+        .flat_map(|line| {
+            let mut parts = line
+                .split("nexthop ")
+                .map(|part| part.trim().trim_end_matches(char::from(92)).trim());
+            let base = parts.next().unwrap_or_default();
+            let multipath = parts
+                .filter(|path| !path.is_empty())
+                .map(|path| format!("{base} {path}"))
+                .collect::<Vec<_>>();
+            if multipath.is_empty() {
+                vec![line]
+            } else {
+                multipath
             }
         })
         .collect()
+}
+
+fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute> {
+    let mut routes = Vec::new();
+    let mut iface_col = None;
+    let lines = if macos {
+        output.lines().map(str::to_string).collect()
+    } else {
+        linux_route_lines(output)
+    };
+    for raw in &lines {
+        let fields = raw.split_whitespace().collect::<Vec<_>>();
+        let Some(&first) = fields.first() else {
+            continue;
+        };
+        if macos && first == "Destination" {
+            iface_col = fields.iter().position(|field| *field == "Netif");
+            continue;
+        }
+        let (destination, gateway, interface, scope, metric, kind) = if macos {
+            let Some(iface) = iface_col.and_then(|column| fields.get(column)) else {
+                continue;
+            };
+            let Some(gateway) = fields.get(1) else {
+                continue;
+            };
+            let scoped = fields.get(2).is_some_and(|flags| flags.contains('I'))
+                || gateway.contains('%')
+                || first.contains('%');
+            (
+                first,
+                Some(*gateway),
+                Some(*iface),
+                scoped.then_some(*iface),
+                None,
+                Some("observed"),
+            )
+        } else {
+            let typ = matches!(
+                first,
+                "unreachable"
+                    | "blackhole"
+                    | "prohibit"
+                    | "throw"
+                    | "local"
+                    | "broadcast"
+                    | "multicast"
+            );
+            let destination = if typ {
+                fields.get(1).copied().unwrap_or_default()
+            } else {
+                first
+            };
+            (
+                destination,
+                token_after(&fields, "via"),
+                token_after(&fields, "dev"),
+                token_after(&fields, "scope"),
+                token_after(&fields, "metric").and_then(|v| v.parse::<u32>().ok()),
+                Some(if typ { first } else { "unicast" }),
+            )
+        };
+        let base = destination
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .split('%')
+            .next()
+            .unwrap_or_default();
+        let legacy_macos_v4 =
+            macos && !base.is_empty() && base.split('.').all(|part| part.parse::<u8>().is_ok());
+        if destination != "default" && base.parse::<IpAddr>().is_err() && !legacy_macos_v4 {
+            continue;
+        }
+        let gateway_ip = gateway
+            .and_then(|value| value.split('%').next())
+            .and_then(|value| value.parse::<IpAddr>().ok())
+            .map(|v| v.to_string());
+        routes.push(ParsedRoute {
+            interface_name: interface.map(str::to_string),
+            ip_family: family.into(),
+            destination: destination.into(),
+            gateway_ip,
+            gateway_mac: None,
+            route_kind: kind.map(str::to_string),
+            raw_line: raw.clone(),
+            route_scope: scope.map(str::to_string),
+            table_name: if macos {
+                None
+            } else {
+                Some(token_after(&fields, "table").unwrap_or("main").into())
+            },
+            metric,
+        });
+    }
+    routes
 }
 
 fn token_after<'a>(parts: &'a [&str], key: &str) -> Option<&'a str> {
@@ -4228,34 +3958,38 @@ fn parse_gateway_macs(output: &str) -> BTreeMap<String, String> {
 }
 
 fn address_source(line: &str) -> String {
-    if line.contains(" dynamic") || line.contains(" mngtmpaddr") {
-        "dynamic".to_string()
+    if line.split_whitespace().any(|value| value == "dynamic") {
+        "dynamic".into()
+    } else if line.split_whitespace().any(|value| value == "temporary") {
+        "temporary".into()
     } else {
-        "static".to_string()
+        "unknown".into()
     }
 }
 
 fn interface_kind(interface_name: &str) -> String {
     let name = interface_name.to_ascii_lowercase();
-    if name.contains("ppp") || name.contains("pppoe") {
-        "pppoe".to_string()
-    } else if name.contains("tun")
-        || name.contains("tap")
-        || name.contains("wg")
-        || name.contains("vpn")
-        || name.contains("tailscale")
-        || name.contains("zt")
-    {
-        "vpn".to_string()
-    } else if name.contains("br") || name.contains("bridge") {
-        "bridge".to_string()
-    } else if name.contains("vlan") || name.contains('.') {
-        "vlan".to_string()
-    } else if name.contains("wl") || name.contains("wifi") {
-        "wifi".to_string()
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    if starts(&["lo"]) {
+        "loopback"
+    } else if starts(&["ppp"]) {
+        "ppp"
+    } else if starts(&["utun", "tun", "tap", "wg", "vpn", "tailscale", "zt"]) {
+        "tunnel (name hint)"
+    } else if starts(&["br", "bridge"]) {
+        "bridge (name hint)"
+    } else if starts(&["vlan"]) || name.contains('.') {
+        "vlan (name hint)"
+    } else if starts(&["veth", "vet", "docker", "virbr", "vmnet", "awdl"]) {
+        "virtual (name hint)"
+    } else if starts(&["wl", "wifi"]) {
+        "wifi (name hint)"
+    } else if starts(&["eth", "en"]) {
+        "ethernet-like (name hint)"
     } else {
-        "ethernet".to_string()
+        "unknown"
     }
+    .into()
 }
 
 fn network_cidr(ip_cidr: &str) -> Option<String> {
@@ -4299,11 +4033,8 @@ async fn save_user_key(
     owner_email: &str,
     payload: UpsertUserKeyRequest,
 ) -> Result<()> {
-    let key_type = payload
-        .public_key
-        .split_whitespace()
-        .next()
-        .map(|v| v.to_string());
+    let (key_type, public_key, fingerprint) = ssh_import::parse_authorized_key(&payload.public_key)
+        .ok_or_else(|| anyhow!("invalid public key"))?;
     sqlx::query(
         "INSERT INTO user_ssh_keys (id, owner_email, name, private_key_path, public_key, key_type, fingerprint)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -4313,16 +4044,24 @@ async fn save_user_key(
     .bind(owner_email)
     .bind(payload.name)
     .bind(payload.private_key_path)
-    .bind(&payload.public_key)
+    .bind(public_key)
     .bind(key_type)
-    .bind(simple_fingerprint(&payload.public_key))
+    .bind(fingerprint)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-fn simple_fingerprint(public_key: &str) -> String {
-    format!("inline:{}", public_key.chars().take(32).collect::<String>())
+async fn deliver_magic_link(state: &AppState, email: &str, login_url: &str) -> Result<()> {
+    #[cfg(test)]
+    if let Some(mailbox) = &state.test_mailbox {
+        mailbox
+            .write()
+            .await
+            .push((email.to_owned(), login_url.to_owned()));
+        return Ok(());
+    }
+    send_magic_link(&state.config, email, login_url).await
 }
 
 async fn send_magic_link(config: &Config, to: &str, login_url: &str) -> Result<()> {
@@ -4352,8 +4091,15 @@ fn error(status: StatusCode, err: anyhow::Error) -> axum::response::Response {
     (
         status,
         Json(ApiError {
-            error: err.to_string(),
+            error: if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
+                "operation failed".into()
+            } else {
+                err.to_string()
+            },
         }),
     )
         .into_response()
 }
+
+#[cfg(test)]
+mod tests;

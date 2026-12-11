@@ -10,29 +10,16 @@ import type { TopologyEdge, TopologyNode, TopologyResponse } from '../types/topo
 const { Title, Paragraph, Text } = Typography;
 
 const NODE_FILTERS = [
-  { value: 'router', labelKey: 'show_routers' },
   { value: 'host', labelKey: 'show_hosts' },
-  { value: 'network', labelKey: 'show_networks' },
   { value: 'subnet', labelKey: 'show_subnets' },
-  { value: 'vpn', labelKey: 'show_vpn_nodes' },
-  { value: 'ssh_key', labelKey: 'show_ssh_keys' },
 ];
 
-const EDGE_FILTERS = [
-  { value: 'lan', labelKey: 'show_lan_links' },
-  { value: 'gateway', labelKey: 'show_gateways' },
-  { value: 'vpn', labelKey: 'show_vpn_links' },
-  { value: 'trust', labelKey: 'show_ssh_trust' },
-  { value: 'proxy_jump', labelKey: 'show_proxy_jump' },
-  { value: 'route', labelKey: 'show_routes' },
-  { value: 'ssh', labelKey: 'show_ssh_links' },
-];
-
-const DEFAULT_NODE_TYPES = ['router', 'subnet'];
-const DEFAULT_EDGE_TYPES = ['gateway', 'vpn'];
+const EDGE_FILTERS = [{ value: 'belongs_to', labelKey: 'show_lan_links' }];
+const DEFAULT_NODE_TYPES = ['host', 'subnet'];
+const DEFAULT_EDGE_TYPES = ['belongs_to'];
 
 export function TopologyPage({ embedded = false }: { embedded?: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { authParams } = useAuth();
   const [topology, setTopology] = useState<TopologyResponse>({ nodes: [], edges: [] });
   const [selectedNodeTypes, setSelectedNodeTypes] = useState<string[]>(DEFAULT_NODE_TYPES);
@@ -110,9 +97,9 @@ export function TopologyPage({ embedded = false }: { embedded?: boolean }) {
           <Button icon={<DownloadOutlined />} onClick={exportPlantUml}>{t('export_plantuml')}</Button>
           <Tag color="blue">{`${counts.nodes} ${t('nodes')}`}</Tag>
           <Tag color="green">{`${counts.edges} ${t('edges')}`}</Tag>
-          <Tag>{`${counts.routers} ${t('routers')}`}</Tag>
           <Tag>{`${counts.hosts} ${t('hosts')}`}</Tag>
-          <Text type="secondary">{t('topology_router_view_hint')}</Text>
+          <Text type="secondary">{i18n.language.startsWith('zh') ? '虛線表示歷史觀測。相同 CIDR 不代表同一網段。' : 'Dashed links are historical. Equal CIDRs do not imply a shared segment.'}</Text>
+          {topology.snapshot_version && <Text type="secondary">Snapshot {topology.snapshot_version}</Text>}
         </Space>
         <div className="topology-filter-row">
           <Text type="secondary">{t('node_filters')}</Text>

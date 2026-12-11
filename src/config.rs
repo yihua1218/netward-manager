@@ -1,6 +1,4 @@
-use serde::Serialize;
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone)]
 pub struct Config {
     pub public_url: String,
     pub database_url: String,
@@ -16,15 +14,8 @@ pub struct Config {
     pub initial_ssh_owner_email: Option<String>,
     pub initial_ssh_source_label: String,
     pub initial_ssh_host: Option<String>,
-    pub initial_ssh_port: u16,
-    pub initial_ssh_user: Option<String>,
-    pub initial_ssh_identity_file: Option<String>,
     pub initial_ssh_config_paths: Vec<String>,
     pub initial_ssh_key_dir: String,
-    pub ai_enabled: bool,
-    pub ai_api_base_url: String,
-    pub ai_api_key: Option<String>,
-    pub ai_model_name: String,
 }
 
 impl Config {
@@ -71,36 +62,13 @@ impl Config {
             initial_ssh_host: std::env::var("NETWARD_INITIAL_SSH_HOST")
                 .ok()
                 .filter(|v| !v.is_empty()),
-            initial_ssh_port: std::env::var("NETWARD_INITIAL_SSH_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(22),
-            initial_ssh_user: std::env::var("NETWARD_INITIAL_SSH_USER")
-                .ok()
-                .filter(|v| !v.is_empty()),
-            initial_ssh_identity_file: std::env::var("NETWARD_INITIAL_SSH_IDENTITY_FILE")
-                .ok()
-                .filter(|v| !v.is_empty()),
             initial_ssh_config_paths: std::env::var("NETWARD_INITIAL_SSH_CONFIG_PATHS")
-                .unwrap_or_else(|_| "~/.ssh/config".to_string())
+                .unwrap_or_default()
                 .split(',')
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .collect(),
-            initial_ssh_key_dir: std::env::var("NETWARD_INITIAL_SSH_KEY_DIR")
-                .unwrap_or_else(|_| "~/.ssh".to_string()),
-            ai_enabled: bool_env("NETWARD_AI_ENABLED", false)
-                || std::env::var("AI_API_BASE_URL")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .is_some(),
-            ai_api_base_url: std::env::var("AI_API_BASE_URL")
-                .unwrap_or_else(|_| "http://localhost:1234/v1".to_string()),
-            ai_api_key: std::env::var("AI_API_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty()),
-            ai_model_name: std::env::var("AI_MODEL_NAME")
-                .unwrap_or_else(|_| "local-model".to_string()),
+            initial_ssh_key_dir: std::env::var("NETWARD_INITIAL_SSH_KEY_DIR").unwrap_or_default(),
         }
     }
 }

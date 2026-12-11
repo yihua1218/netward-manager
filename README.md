@@ -2,7 +2,7 @@
 
 Netward Manager is a local-first network operations inventory for SSH Hosts, OpenWrt routers, VPN links, SSH keys, `authorized_keys` trust, and managed SSH config generation.
 
-It is designed for teams that have SSH hosts spread across many routers, accounts, ports, and private networks, and need one place to import, inspect, merge, audit, and safely regenerate `~/.ssh/config`.
+It is designed for teams that have SSH hosts spread across many routers, accounts, ports, and private networks, and need one place to import, inspect, merge, audit, and review and download tenant SSH configuration previews.
 
 ## Current Capabilities
 
@@ -15,7 +15,7 @@ It is designed for teams that have SSH hosts spread across many routers, account
 - Network topology grouping by subnet, default gateway IP, and default gateway MAC.
 - OpenVPN server/client discovery on routers.
 - SSH key inventory with usage counts, trust counts, source host tracking, and key archive support.
-- `~/.ssh/config` preview, backup, restore, validation, and guarded replacement.
+- Tenant SSH config preview, download, validation and versioned diff. Shared Web SSH apply and restore are disabled.
 - About page with Netward Assistant and local problem report collection.
 - Docker image build support through GitHub Actions.
 
@@ -70,7 +70,7 @@ Use `--dry-run` or omit `--yes` to review before writing. Existing target files 
 
 Runtime state is stored in local SQLite by default. Private keys are not copied into generated SSH config. OpenVPN config collection redacts common secret-bearing fields before storing raw config previews.
 
-When replacing `~/.ssh/config`, Netward first creates a timestamped backup named `~/.ssh/config-<timestamp>`.
+Web never replaces or restores a shared SSH configuration. See the [SSH config guide](docs/SSH-CONFIG.md).
 
 ## License
 

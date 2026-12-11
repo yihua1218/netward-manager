@@ -1,9 +1,9 @@
-mod ai;
 mod backup;
 mod config;
 mod db;
 mod inventory;
 mod models;
+mod probe;
 mod ssh_config;
 mod ssh_import;
 mod topology;
@@ -12,7 +12,7 @@ mod web;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use inventory::{Inventory, InventorySummary};
-use similar::{ChangeTag, TextDiff};
+use similar::TextDiff;
 use ssh_config::{render_ssh_config, validate_inventory};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -179,18 +179,29 @@ async fn preview_config(repo: &Path) -> Result<()> {
 }
 
 async fn diff_config(repo: &Path, target: Option<PathBuf>) -> Result<()> {
-    let desired = render_ssh_config(&load(repo).await?);
-    let target = target.unwrap_or_else(default_generated_config_path);
-    let current = tokio::fs::read_to_string(&target).await.unwrap_or_default();
-    let diff = TextDiff::from_lines(&current, &desired);
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "-",
-            ChangeTag::Insert => "+",
-            ChangeTag::Equal => " ",
-        };
-        print!("{sign}{change}");
+    let inv = load(repo).await?;
+    if validate_inventory(&inv).has_errors() {
+        bail!("refusing to diff invalid YAML inventory");
     }
+    let desired = render_ssh_config(&inv);
+    let target = target.unwrap_or_else(default_generated_config_path);
+    let current = match tokio::fs::read_to_string(&target).await {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("read baseline {}", target.display())),
+    };
+    let source = repo.join("inventory/netward.yaml");
+    eprintln!(
+        "CLI source: {} | baseline/target: {}",
+        source.display(),
+        target.display()
+    );
+    let diff = TextDiff::from_lines(&current, &desired);
+    print!(
+        "{}",
+        diff.unified_diff()
+            .header("CLI target baseline", "CLI YAML-generated preview")
+    );
     Ok(())
 }
 
