@@ -14,6 +14,8 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
 const SSH_TIMEOUT: Duration = Duration::from_secs(120);
 const FRAME: &str = "NETWARD/1";
+const HOSTNAME_COMMAND: &str =
+    "if name=$(hostname 2>/dev/null) && [ -n \"$name\" ]; then printf \"%s\\n\" \"$name\"; else uname -n; fi";
 
 #[derive(Debug, Serialize)]
 struct SshEndpoint {
@@ -82,6 +84,8 @@ struct Section<T> {
     data: Option<T>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     excluded_rows: ExcludedRows,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_view: Option<MacosRouteView>,
 }
 
 impl<T> Section<T> {
@@ -90,6 +94,7 @@ impl<T> Section<T> {
             status,
             data: None,
             excluded_rows: BTreeMap::new(),
+            route_view: None,
         }
     }
 
@@ -98,8 +103,17 @@ impl<T> Section<T> {
             status,
             data: Some(data),
             excluded_rows: BTreeMap::new(),
+            route_view: None,
         }
     }
+}
+
+#[derive(Serialize)]
+struct MacosRouteView {
+    command: &'static str,
+    scope: &'static str,
+    system_wide_completeness: &'static str,
+    row_classes: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Serialize)]
@@ -335,7 +349,7 @@ section() {{
 platform=$(uname -s 2>/dev/null)
 platform_status=$?
 printf '%s\n%s platform %s\n' "$platform" '{FRAME}' "$platform_status"
-section hostname hostname
+section hostname sh -c '{HOSTNAME_COMMAND}'
 section user id -un
 case "$platform" in
 Linux)
@@ -469,17 +483,34 @@ fn decode(snapshot: &mut Snapshot, output: &str) {
         }
         _ => section(&frames, "interfaces", |_| None),
     };
-    for (name, family, target) in [
-        ("ipv4", "ipv4", &mut snapshot.ipv4_routes),
-        ("ipv6", "ipv6", &mut snapshot.ipv6_routes),
+    for (name, command, target) in [
+        ("ipv4", MACOS_NETWORK[1], &mut snapshot.ipv4_routes),
+        ("ipv6", MACOS_NETWORK[2], &mut snapshot.ipv6_routes),
     ] {
         *target = match frames.get(name) {
-            Some((Status::Ok, data)) => match parse_route_observation(data, family, macos) {
+            Some((Status::Ok, data)) => match parse_route_observation(data, name, macos) {
                 Ok((routes, excluded)) => observation(routes, excluded),
                 Err(_) => Section::unavailable(Status::InvalidOutput),
             },
             _ => section(&frames, name, |_| None),
         };
+        if macos {
+            let mut row_classes = BTreeMap::new();
+            for class in target
+                .data
+                .iter()
+                .flatten()
+                .filter_map(|route| route.row_class)
+            {
+                *row_classes.entry(class).or_default() += 1;
+            }
+            target.route_view = Some(MacosRouteView {
+                command,
+                scope: "collector_process_visible",
+                system_wide_completeness: "unverified",
+                row_classes,
+            });
+        }
     }
 }
 
@@ -542,10 +573,20 @@ fn print_snapshot(snapshot: &Snapshot) {
         ("IPv6", &snapshot.ipv6_routes),
     ] {
         println!("  {family} routes {:?}", routes.status);
+        if let Some(view) = &routes.route_view {
+            println!("    {} ({})", view.command, view.scope);
+            println!(
+                "    System-wide completeness {}",
+                view.system_wide_completeness
+            );
+            for (class, count) in &view.row_classes {
+                println!("    {class} {count}");
+            }
+        }
         print_excluded(&routes.excluded_rows);
         for route in routes.data.iter().flatten() {
             println!(
-                "    {:?} gateway={:?} zone={:?} interface={:?} scope={:?} table={:?} metric={:?} kind={:?} flags={:?} expires={:?} from={:?}",
+                "    {:?} gateway={:?} zone={:?} interface={:?} scope={:?} table={:?} metric={:?} kind={:?} class={:?} flags={:?} expires={:?} from={:?}",
                 route.destination,
                 route.gateway_ip.as_ref().or(route.gateway_link.as_ref()),
                 route.gateway_zone,
@@ -554,6 +595,7 @@ fn print_snapshot(snapshot: &Snapshot) {
                 route.table_name,
                 route.metric,
                 route.route_kind,
+                route.row_class,
                 route.flags,
                 route.expires_in_seconds,
                 route.source_selector,
@@ -571,6 +613,26 @@ fn print_excluded(rows: &ExcludedRows) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hostname_uses_uname_when_hostname_is_unavailable() {
+        for (hostname_body, expected) in [
+            ("printf 'discard-me'; return 127", "fixture-fallback"),
+            (":", "fixture-fallback"),
+            ("printf 'fixture-primary\\n'", "fixture-primary"),
+        ] {
+            let shell = format!(
+                "hostname() {{ {hostname_body}; }}\nuname() {{ [ \"$1\" = -n ] && printf 'fixture-fallback\\n'; }}\n{HOSTNAME_COMMAND}"
+            );
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &shell]);
+            let output = command_output(&mut command, None, LOCAL_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(output.trim(), expected);
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -730,15 +792,28 @@ Destination Gateway Flags Netif Expire
 default fe80::1%en0 UGcIg en0
 default fe80::1%utun2 UGcIg utun2
 default link#4 UCSIg utun3
+2001:db8::10 2:0:0:0:0:1 UHLWI en0 251
+2001:db8::11 link#4 UHWIi en0
+2001:db8::12 fe80::1 UH en0
+2001:db8::13 link#4 UHL en0
 NETWARD/1 ipv6 0
 NETWARD/1 done
 ",
         );
         assert!(snapshot.complete());
         assert_eq!(snapshot.ipv4_routes.status, Status::Empty);
+        let view = snapshot.ipv6_routes.route_view.unwrap();
+        assert_eq!(view.scope, "collector_process_visible");
+        assert_eq!(view.system_wide_completeness, "unverified");
+        assert_eq!(view.command, "netstat -rn -f inet6");
+        assert_eq!(view.row_classes["route"], 3);
+        assert_eq!(view.row_classes["cloned_link_layer_cache"], 1);
+        assert_eq!(view.row_classes["cloned_route"], 1);
+        assert_eq!(view.row_classes["host_route"], 1);
+        assert_eq!(view.row_classes["link_layer_cache"], 1);
         let routes = snapshot.ipv6_routes.data.unwrap();
-        assert_eq!(routes.len(), 3);
-        assert!(routes.iter().all(|route| route.is_default));
+        assert_eq!(routes.len(), 7);
+        assert_eq!(routes.iter().filter(|route| route.is_default).count(), 3);
         assert_eq!(routes[0].gateway_ip.as_deref(), Some("fe80::1"));
         assert_eq!(routes[0].route_scope.as_deref(), Some("en0"));
         assert_eq!(routes[1].gateway_zone.as_deref(), Some("utun2"));
@@ -905,6 +980,8 @@ short-row
                     *native_defaults.entry(fields[iface_column]).or_insert(0) += 1;
                 }
             }
+            let view = parsed.route_view.unwrap();
+            assert_eq!(view.system_wide_completeness, "unverified");
             let routes = parsed.data.unwrap();
             let mut defaults = BTreeMap::new();
             for route in routes.iter().filter(|route| route.is_default) {
@@ -918,6 +995,7 @@ short-row
             assert_eq!(parsed.status, Status::Ok);
             assert_eq!(excluded, 0);
             assert_eq!(native_rows.len(), routes.len());
+            assert_eq!(routes.len(), view.row_classes.values().sum::<usize>());
             assert!(native_rows
                 .iter()
                 .zip(&routes)

@@ -46,6 +46,8 @@ pub(crate) struct ParsedRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) flags: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) row_class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) expires_in_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_selector: Option<String>,
@@ -407,6 +409,7 @@ pub(crate) fn parse_route_observation(
         } else {
             None
         };
+        let flags = if macos { fields.get(2).copied() } else { None };
         routes.push(ParsedRoute {
             interface_name: interface.map(str::to_string),
             ip_family: family.into(),
@@ -418,9 +421,8 @@ pub(crate) fn parse_route_observation(
             gateway_link,
             gateway_mac: None,
             route_kind: kind.map(str::to_string),
-            flags: macos
-                .then(|| fields.get(2).map(|flags| flags.to_string()))
-                .flatten(),
+            flags: flags.map(str::to_string),
+            row_class: flags.map(macos_route_class),
             expires_in_seconds: expires_col.and_then(|col| fields.get(col)?.parse().ok()),
             source_selector: if macos {
                 None
@@ -441,6 +443,20 @@ pub(crate) fn parse_route_observation(
         return Err(anyhow!("unsupported"));
     }
     Ok((routes, excluded))
+}
+
+fn macos_route_class(flags: &str) -> &'static str {
+    match (
+        flags.contains('L'),
+        flags.contains('W'),
+        flags.contains('H'),
+    ) {
+        (true, true, _) => "cloned_link_layer_cache",
+        (true, false, _) => "link_layer_cache",
+        (false, true, _) => "cloned_route",
+        (false, false, true) => "host_route",
+        (false, false, false) => "route",
+    }
 }
 
 fn route_gateway<'a>(fields: &[&'a str]) -> Option<&'a str> {
