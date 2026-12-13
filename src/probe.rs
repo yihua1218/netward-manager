@@ -4,7 +4,11 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use sqlx::{sqlite::SqliteRow, Row};
 use std::{net::IpAddr, path::PathBuf, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -250,11 +254,11 @@ impl Authority {
 
     async fn run(&self, profile: &Profile, remote: &str) -> Result<String> {
         let host = endpoint(&profile.endpoint).ok_or_else(|| anyhow!("not_authorized"))?;
-        let mut child = Command::new("/usr/bin/ssh")
+        let mut command = Command::new("/usr/bin/ssh");
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
-            .kill_on_drop(true)
             .arg("-F")
             .arg(&self.config)
             .args([
@@ -308,63 +312,91 @@ impl Authority {
             .arg(profile.port.to_string())
             .arg("--")
             .arg(&profile.alias)
-            .arg(remote)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| anyhow!("error"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("error"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("error"))?;
-        let operation = async {
-            let mut output = Vec::new();
-            let mut diagnostic = Vec::new();
-            const LIMIT: u64 = 1024 * 1024;
-            let mut stdout = stdout.take(LIMIT + 1);
-            let mut stderr = stderr.take(8193);
-            tokio::try_join!(
-                stdout.read_to_end(&mut output),
-                stderr.read_to_end(&mut diagnostic)
-            )?;
-            if diagnostic.len() > 8192 {
-                return Err(anyhow!("output_limit"));
+            .arg(remote);
+        command_output(&mut command, None, Duration::from_secs(12)).await
+    }
+}
+
+pub(crate) async fn command_output(
+    command: &mut Command,
+    input: Option<&str>,
+    time_limit: Duration,
+) -> Result<String> {
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| anyhow!("error"))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or_else(|| anyhow!("error"))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow!("error"))?;
+    let send_input = async {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            if let Err(error) = stdin.write_all(input.as_bytes()).await {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(error);
+                }
             }
+        }
+        Ok(())
+    };
+    let operation = async {
+        let mut output = Vec::new();
+        let mut diagnostic = Vec::new();
+        const LIMIT: u64 = 1024 * 1024;
+        let read_stdout = async {
+            stdout.take(LIMIT + 1).read_to_end(&mut output).await?;
             if output.len() as u64 > LIMIT {
                 return Err(anyhow!("output_limit"));
             }
-            let status = child.wait().await?;
-            match status.code() {
-                Some(0) => String::from_utf8(output).map_err(|_| anyhow!("invalid_output")),
-                Some(44) => Err(anyhow!("missing")),
-                Some(69) => Err(anyhow!("unsupported")),
-                Some(77) => Err(anyhow!("denied")),
-                Some(255) => {
-                    let diagnostic = String::from_utf8_lossy(&diagnostic);
-                    let reason = if diagnostic
-                        .lines()
-                        .any(|line| line.contains("Permission denied ("))
-                    {
-                        "authentication_denied"
-                    } else if diagnostic
-                        .lines()
-                        .any(|line| line == "Host key verification failed.")
-                    {
-                        "host_key_unverified"
-                    } else if diagnostic.lines().any(|line| {
-                        line.starts_with("ssh: connect to host ")
-                            && line.ends_with(": Connection refused")
-                    }) {
-                        "ssh_refused"
-                    } else {
-                        "connection_unverified"
-                    };
-                    Err(anyhow!("{reason}"))
-                }
-                _ => Err(anyhow!("error")),
-            }
+            Ok(())
         };
-        timeout(Duration::from_secs(12), operation)
-            .await
-            .map_err(|_| anyhow!("timeout"))?
-    }
+        let read_stderr = async {
+            stderr.take(8193).read_to_end(&mut diagnostic).await?;
+            if diagnostic.len() > 8192 {
+                return Err(anyhow!("output_limit"));
+            }
+            Ok(())
+        };
+        tokio::try_join!(read_stdout, read_stderr, async { Ok(send_input.await?) })?;
+        let status = child.wait().await?;
+        match status.code() {
+            Some(0) => String::from_utf8(output).map_err(|_| anyhow!("invalid_output")),
+            Some(44) => Err(anyhow!("missing")),
+            Some(69) => Err(anyhow!("unsupported")),
+            Some(77) => Err(anyhow!("denied")),
+            Some(255) => {
+                let diagnostic = String::from_utf8_lossy(&diagnostic);
+                let reason = if diagnostic
+                    .lines()
+                    .any(|line| line.contains("Permission denied ("))
+                {
+                    "authentication_denied"
+                } else if diagnostic
+                    .lines()
+                    .any(|line| line == "Host key verification failed.")
+                {
+                    "host_key_unverified"
+                } else if diagnostic.lines().any(|line| {
+                    line.starts_with("ssh: connect to host ")
+                        && line.ends_with(": Connection refused")
+                }) {
+                    "ssh_refused"
+                } else {
+                    "connection_unverified"
+                };
+                Err(anyhow!("{reason}"))
+            }
+            _ => Err(anyhow!("error")),
+        }
+    };
+    timeout(time_limit, operation)
+        .await
+        .map_err(|_| anyhow!("timeout"))?
 }

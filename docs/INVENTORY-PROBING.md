@@ -1,5 +1,29 @@
 # 授權主機盤點與網路觀測
 
+## 操作員本機 CLI
+
+在持有既有 OpenSSH 設定的操作員機器上，從 Netward 專案根目錄執行：
+
+```sh
+cargo run --locked -- workstation --local
+cargo run --locked -- --json workstation --ssh server --ssh build
+cargo run --locked -- --json workstation --local --ssh server
+```
+
+每個 `--ssh ALIAS` 都是一次獨立選取，也可以單獨使用 `--local`。別名依本機 OpenSSH 規則解析。直接填入的名稱也可能依 OpenSSH 規則成為主機名，因此只傳入已逐一核准的入口。CLI 依次觀測選取的目標，JSON 為陣列。同一 HostName 的不同別名和連接埠保有各自的結果。完成全部必要觀測時退出碼為 0。遇到部分失敗仍會先輸出各站結果，退出碼為 1。既有 Web 維運流程見下節。
+
+OpenSSH 使用操作員本機的設定及驗證方式，包括本機 SSH agent、金鑰與互動提示。私鑰留在原位，由 OpenSSH 正常使用。連線前使用 `ssh -G` 解析設定，包括既有設定中的 `Include` 與 `Match`，所以應使用自己信任的設定檔及其本機輔助程式。CLI 要求已受信任的 known_hosts 資料，禁用 DNS 主機金鑰信任、localhost 免驗例外、自動更新主機金鑰、外部 known-hosts 指令、SSH 共用連線、GSSAPI 認證委派及 agent、X11、埠與 tunnel 轉送。若生效設定需要 ProxyJump 或 ProxyCommand，該站回報 `proxy_unsupported` 並跳過。主機名稱 canonicalization 關閉，直接入口應使用有效的 HostName。
+
+本機用 `/bin/sh` 執行，SSH 每站用一個新 session 執行固定的 `sh -s`。輸出記下採集起迄 UTC、SSH alias 及解析的端點／埠／帳號、觀測到的主機名與執行帳號。SSH 的 `execution: ok` 表示 CLI 收到固定採集程式的完整回應。各節獨立記錄狀態，`empty` 是成功取得的空路由表，`missing`、`unsupported`、`invalid_output`、`error` 和 `unavailable` 表示不同的證據缺口。每筆預設路由保留 `is_default`、閘道、介面、scope、table 與 metric 等可觀測欄位。macOS 的 IPv6 閘道 zone 與 on-link 值可分別查看。每次 SSH 採集含驗證的總時間上限為 120 秒，直接連線階段的 OpenSSH timeout 為 5 秒。
+
+Linux／OpenWrt 目標需提供支援 address 和雙棧路由表的 `ip`，macOS 目標需提供 `ifconfig` 與 `netstat`。共用解析器讀取觀測到的路由表，部分平台或工具版本可能回報不支援或輸出格式錯誤。Windows 作為發起端或原生目標目前未支援。Windows SSH 若無相容的 `sh`，會回報採集失敗，無法產生 Windows 介面或路由證據。
+
+### CLI 驗證
+
+- 本機 macOS 透過 CLI 實測 JSON 和文字輸出，介面、IPv4 與 IPv6 路由三節均成功，兩種位址族皆保有多筆預設路由。
+- 離線 OpenSSH fixture 經 `ssh -G` 驗證同 HostName 不同埠的解析、拒絕 proxy 設定和 SSH 安全選項。Linux／OpenWrt 與 macOS 的解析 fixture 涵蓋單節失敗、空表、缺失、格式錯誤、multipath、scoped default 和 on-link gateway。
+- 真機 SSH 驗收由已獲授權的操作員執行 `--ssh server --ssh build`。每站分別檢查 `execution`、`endpoint.port`、觀測到的執行帳號及三個網路分節，再核對各筆預設路由。此驗收尚未執行。
+
 ## 操作入口
 
 1. 登入同源的 Netward UI。在「資產清單 → SSH 主機」用「新增主機」或由管理員在「設定」匯入已整理的 SSH 清單。每個別名、帳號、端點、連接埠、跳板和來源都保留為獨立設定。候選只表示同來源同連線設定，或可能同一設備，不會自動合併。

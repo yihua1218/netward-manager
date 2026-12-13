@@ -1,0 +1,731 @@
+//! Operator CLI only. SSH configuration comes from OpenSSH on the invoking machine.
+use crate::network_observation::{
+    parse_interfaces, parse_os_release_id, parse_routes, ParsedInterface, ParsedRoute,
+    LINUX_NETWORK, MACOS_NETWORK,
+};
+use crate::probe::{command_output, endpoint, safe_atom};
+use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::process::Command;
+
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
+const SSH_TIMEOUT: Duration = Duration::from_secs(120);
+const FRAME: &str = "NETWARD/1";
+
+#[derive(Debug, Serialize)]
+struct SshEndpoint {
+    hostname: String,
+    port: u16,
+    user: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+enum Target {
+    Local,
+    Ssh {
+        alias: String,
+        endpoint: Option<SshEndpoint>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Empty,
+    Missing,
+    Unsupported,
+    InvalidOutput,
+    Error,
+    Denied,
+    Unavailable,
+    ProxyUnsupported,
+    ConfigurationError,
+    AuthenticationDenied,
+    HostKeyUnverified,
+    SshRefused,
+    ConnectionUnverified,
+    OutputLimit,
+    Timeout,
+}
+
+impl Status {
+    fn from_process_error(error: anyhow::Error) -> Self {
+        match error.to_string().as_str() {
+            "authentication_denied" => Self::AuthenticationDenied,
+            "host_key_unverified" => Self::HostKeyUnverified,
+            "ssh_refused" => Self::SshRefused,
+            "connection_unverified" => Self::ConnectionUnverified,
+            "invalid_output" => Self::InvalidOutput,
+            "output_limit" => Self::OutputLimit,
+            "timeout" => Self::Timeout,
+            "missing" => Self::Missing,
+            "unsupported" => Self::Unsupported,
+            "denied" => Self::Denied,
+            _ => Self::Error,
+        }
+    }
+
+    fn successful(self) -> bool {
+        matches!(self, Self::Ok | Self::Empty)
+    }
+}
+
+#[derive(Serialize)]
+struct Section<T> {
+    status: Status,
+    data: Option<T>,
+}
+
+impl<T> Section<T> {
+    fn unavailable(status: Status) -> Self {
+        Self { status, data: None }
+    }
+
+    fn observed(data: T, status: Status) -> Self {
+        Self {
+            status,
+            data: Some(data),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    target: Target,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    // For SSH, ok means both connection and execution of the collection protocol were observed.
+    execution: Status,
+    hostname: Section<String>,
+    execution_user: Section<String>,
+    platform: Section<&'static str>,
+    os_release_id: Section<String>,
+    interfaces: Section<Vec<ParsedInterface>>,
+    ipv4_routes: Section<Vec<ParsedRoute>>,
+    ipv6_routes: Section<Vec<ParsedRoute>>,
+}
+
+impl Snapshot {
+    fn new(target: Target) -> Self {
+        let now = Utc::now();
+        Self {
+            target,
+            started_at: now,
+            finished_at: now,
+            execution: Status::Unavailable,
+            hostname: Section::unavailable(Status::Unavailable),
+            execution_user: Section::unavailable(Status::Unavailable),
+            platform: Section::unavailable(Status::Unavailable),
+            os_release_id: Section::unavailable(Status::Unavailable),
+            interfaces: Section::unavailable(Status::Unavailable),
+            ipv4_routes: Section::unavailable(Status::Unavailable),
+            ipv6_routes: Section::unavailable(Status::Unavailable),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        [
+            self.execution,
+            self.hostname.status,
+            self.execution_user.status,
+            self.platform.status,
+            self.interfaces.status,
+            self.ipv4_routes.status,
+            self.ipv6_routes.status,
+        ]
+        .into_iter()
+        .all(Status::successful)
+    }
+}
+
+pub(crate) async fn run(local: bool, aliases: Vec<String>, json: bool) -> Result<()> {
+    if !local && aliases.is_empty() {
+        bail!("select --local or at least one --ssh ALIAS");
+    }
+    if aliases.iter().any(|alias| !safe_atom(alias)) {
+        bail!("SSH aliases may contain only ASCII letters, digits, dots, underscores and hyphens and cannot start with a hyphen");
+    }
+
+    let script = collection_script();
+    let mut snapshots = Vec::new();
+    if local {
+        snapshots.push(collect(Target::Local, &script).await);
+    }
+    for alias in aliases {
+        snapshots.push(
+            collect(
+                Target::Ssh {
+                    alias,
+                    endpoint: None,
+                },
+                &script,
+            )
+            .await,
+        );
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snapshots)?);
+    } else {
+        for snapshot in &snapshots {
+            print_snapshot(snapshot);
+        }
+    }
+    if snapshots.iter().any(|snapshot| !snapshot.complete()) {
+        bail!("one or more workstation snapshots are incomplete");
+    }
+    Ok(())
+}
+
+fn ssh_command() -> Command {
+    let mut command = Command::new("/usr/bin/ssh");
+    command.env("LC_ALL", "C").arg("-T");
+    for option in [
+        "StrictHostKeyChecking=yes",
+        "UpdateHostKeys=no",
+        "KnownHostsCommand=none",
+        "VerifyHostKeyDNS=no",
+        "NoHostAuthenticationForLocalhost=no",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "GSSAPIDelegateCredentials=no",
+        "ClearAllForwardings=yes",
+        "Tunnel=no",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "PermitLocalCommand=no",
+        "RemoteCommand=none",
+        "SessionType=default",
+        "StdinNull=no",
+        "ForkAfterAuthentication=no",
+        "CanonicalizeHostname=no",
+        "ConnectTimeout=5",
+        "ConnectionAttempts=1",
+        "LogLevel=ERROR",
+    ] {
+        command.args(["-o", option]);
+    }
+    command
+}
+
+fn parse_ssh_config(output: &str) -> std::result::Result<SshEndpoint, Status> {
+    let fields: BTreeMap<_, _> = output
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    if ["proxyjump", "proxycommand"].iter().any(|key| {
+        fields
+            .get(key)
+            .is_some_and(|value| !value.eq_ignore_ascii_case("none"))
+    }) {
+        return Err(Status::ProxyUnsupported);
+    }
+    let invalid = Status::ConfigurationError;
+    let hostname = fields.get("hostname").copied().ok_or(invalid)?;
+    if endpoint(hostname).is_none() {
+        return Err(invalid);
+    }
+    let user = fields
+        .get("user")
+        .copied()
+        .filter(|user| {
+            !user.is_empty() && !user.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        })
+        .ok_or(invalid)?;
+    let port = fields
+        .get("port")
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .ok_or(invalid)?;
+    Ok(SshEndpoint {
+        hostname: hostname.into(),
+        port,
+        user: user.into(),
+    })
+}
+
+fn remote_command(alias: &str, target: &SshEndpoint) -> Command {
+    let mut command = ssh_command();
+    command
+        .args(["-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o"])
+        .arg(format!("HostName={}", target.hostname))
+        .arg("-p")
+        .arg(target.port.to_string())
+        .args(["-l", &target.user, "--", alias, "sh -s"]);
+    command
+}
+
+async fn collect(target: Target, script: &str) -> Snapshot {
+    let mut snapshot = Snapshot::new(target);
+    let result = collect_output(&mut snapshot.target, script).await;
+    snapshot.finished_at = Utc::now();
+    match result {
+        Ok(output) => decode(&mut snapshot, &output),
+        Err(status) => {
+            snapshot.execution = status;
+            if matches!(snapshot.target, Target::Local) && cfg!(windows) {
+                snapshot.platform = Section::observed("windows", Status::Unsupported);
+            }
+        }
+    }
+    snapshot
+}
+
+async fn collect_output(target: &mut Target, script: &str) -> std::result::Result<String, Status> {
+    if !cfg!(unix) {
+        return Err(Status::Unsupported);
+    }
+    let (mut command, time_limit) = match target {
+        Target::Local => {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-s")
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+            (command, LOCAL_TIMEOUT)
+        }
+        Target::Ssh { alias, endpoint } => {
+            let config = command_output(
+                ssh_command().args(["-G", "--", alias]),
+                None,
+                CONFIG_TIMEOUT,
+            )
+            .await
+            .map_err(|error| match Status::from_process_error(error) {
+                Status::Error => Status::ConfigurationError,
+                status => status,
+            })?;
+            let resolved = parse_ssh_config(&config)?;
+            let command = remote_command(alias, &resolved);
+            *endpoint = Some(resolved);
+            (command, SSH_TIMEOUT)
+        }
+    };
+    command_output(&mut command, Some(script), time_limit)
+        .await
+        .map_err(Status::from_process_error)
+}
+
+fn collection_script() -> String {
+    let linux = network_script(LINUX_NETWORK, ["ip", "ip", "ip"]);
+    let macos = network_script(MACOS_NETWORK, ["ifconfig", "netstat", "netstat"]);
+    format!(
+        r#"export LC_ALL=C
+printf '%s\n' '{FRAME}'
+section() {{
+    name=$1
+    shift
+    "$@"
+    printf '\n%s %s %s\n' '{FRAME}' "$name" "$?"
+}}
+platform=$(uname -s 2>/dev/null)
+platform_status=$?
+printf '%s\n%s platform %s\n' "$platform" '{FRAME}' "$platform_status"
+section hostname hostname
+section user id -un
+case "$platform" in
+Linux)
+    section os_release sh -c '[ -r /etc/os-release ] || exit 44; cat /etc/os-release'
+    {linux}
+    ;;
+Darwin)
+    {macos}
+    ;;
+esac
+printf '%s\n' '{FRAME} done'
+"#
+    )
+}
+
+fn network_script(commands: [&str; 3], tools: [&str; 3]) -> String {
+    ["interfaces", "ipv4", "ipv6"]
+        .into_iter()
+        .zip(commands)
+        .zip(tools)
+        .map(|((name, command), tool)| {
+            format!("section {name} sh -c 'command -v {tool} >/dev/null || exit 69; {command}'\n")
+        })
+        .collect()
+}
+
+fn frames(output: &str) -> Option<BTreeMap<&str, (Status, String)>> {
+    let mut frames = BTreeMap::new();
+    let mut data = String::new();
+    let mut lines = output.lines().skip_while(|line| *line != FRAME);
+    lines.next()?;
+    for line in lines {
+        if line == "NETWARD/1 done" {
+            return data.is_empty().then_some(frames);
+        }
+        if let Some(frame) = line.strip_prefix("NETWARD/1 ") {
+            let (section, code) = frame.split_once(' ')?;
+            let status = match code.parse::<u8>().ok()? {
+                0 => Status::Ok,
+                44 => Status::Missing,
+                69 => Status::Unsupported,
+                77 => Status::Denied,
+                _ => Status::Error,
+            };
+            if frames
+                .insert(section, (status, std::mem::take(&mut data)))
+                .is_some()
+            {
+                return None;
+            }
+        } else {
+            data.push_str(line);
+            data.push('\n');
+        }
+    }
+    None
+}
+
+fn section<T>(
+    frames: &BTreeMap<&str, (Status, String)>,
+    name: &str,
+    parse: impl FnOnce(&str) -> Option<(T, Status)>,
+) -> Section<T> {
+    match frames.get(name) {
+        Some((Status::Ok, data)) => match parse(data) {
+            Some((value, status)) => Section::observed(value, status),
+            None => Section::unavailable(Status::InvalidOutput),
+        },
+        Some((status, _)) => Section::unavailable(*status),
+        None => Section::unavailable(Status::Missing),
+    }
+}
+
+fn decode(snapshot: &mut Snapshot, output: &str) {
+    let Some(frames) = frames(output) else {
+        snapshot.execution = Status::InvalidOutput;
+        return;
+    };
+    snapshot.execution = Status::Ok;
+    let identity = |data: &str| {
+        let value = data.trim();
+        (!value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control))
+            .then(|| (value.to_string(), Status::Ok))
+    };
+    snapshot.hostname = section(&frames, "hostname", identity);
+    snapshot.execution_user = section(&frames, "user", identity);
+    snapshot.os_release_id = Section::unavailable(Status::Unsupported);
+    snapshot.platform = section(&frames, "platform", |data| {
+        Some(match data.trim() {
+            "Darwin" => ("macos", Status::Ok),
+            "Linux" => {
+                snapshot.os_release_id = section(&frames, "os_release", |data| {
+                    parse_os_release_id(data)
+                        .filter(|id| safe_atom(id))
+                        .map(|id| (id, Status::Ok))
+                });
+                if snapshot.os_release_id.data.as_deref() == Some("openwrt") {
+                    ("openwrt", Status::Ok)
+                } else {
+                    ("linux", Status::Ok)
+                }
+            }
+            _ => ("unknown", Status::Unsupported),
+        })
+    });
+    if snapshot.platform.status != Status::Ok {
+        let status = if snapshot.platform.status == Status::Unsupported {
+            Status::Unsupported
+        } else {
+            Status::Unavailable
+        };
+        snapshot.interfaces.status = status;
+        snapshot.ipv4_routes.status = status;
+        snapshot.ipv6_routes.status = status;
+        return;
+    }
+    let macos = snapshot.platform.data == Some("macos");
+    snapshot.interfaces = section(&frames, "interfaces", |data| {
+        parse_interfaces(data, macos)
+            .ok()
+            .map(|items| (items, Status::Ok))
+    });
+    for (name, family, target) in [
+        ("ipv4", "ipv4", &mut snapshot.ipv4_routes),
+        ("ipv6", "ipv6", &mut snapshot.ipv6_routes),
+    ] {
+        *target = section(&frames, name, |data| {
+            parse_routes(data, family, macos).ok().map(|items| {
+                let status = if items.is_empty() {
+                    Status::Empty
+                } else {
+                    Status::Ok
+                };
+                (items, status)
+            })
+        });
+    }
+}
+
+fn print_snapshot(snapshot: &Snapshot) {
+    match &snapshot.target {
+        Target::Local => println!("Local workstation"),
+        Target::Ssh { alias, endpoint } => {
+            println!("SSH alias {alias}");
+            if let Some(endpoint) = endpoint {
+                println!(
+                    "  Endpoint {:?} port {} as {:?}",
+                    endpoint.hostname, endpoint.port, endpoint.user
+                );
+            }
+        }
+    }
+    println!("  {} to {}", snapshot.started_at, snapshot.finished_at);
+    println!("  Execution {:?}", snapshot.execution);
+    println!(
+        "  Hostname {:?} {:?}",
+        snapshot.hostname.status, snapshot.hostname.data
+    );
+    println!(
+        "  Execution account {:?} {:?}",
+        snapshot.execution_user.status, snapshot.execution_user.data
+    );
+    println!(
+        "  Platform {:?} {:?}",
+        snapshot.platform.status, snapshot.platform.data
+    );
+    println!(
+        "  OS release {:?} {:?}",
+        snapshot.os_release_id.status, snapshot.os_release_id.data
+    );
+    println!("  Interfaces {:?}", snapshot.interfaces.status);
+    for interface in snapshot.interfaces.data.iter().flatten() {
+        println!(
+            "    {:?} address={:?} admin_up={:?} link={:?}",
+            interface.interface_name, interface.ip_cidr, interface.admin_up, interface.link_state
+        );
+    }
+    for (family, routes) in [
+        ("IPv4", &snapshot.ipv4_routes),
+        ("IPv6", &snapshot.ipv6_routes),
+    ] {
+        println!("  {family} routes {:?}", routes.status);
+        for route in routes.data.iter().flatten() {
+            println!(
+                "    {:?} gateway={:?} zone={:?} interface={:?} scope={:?} table={:?} metric={:?}",
+                route.destination,
+                route.gateway_ip.as_ref().or(route.gateway_link.as_ref()),
+                route.gateway_zone,
+                route.interface_name,
+                route.route_scope,
+                route.table_name,
+                route.metric
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn openssh_config_fixture_keeps_ports_and_disables_forwarding() {
+        let path = std::env::temp_dir().join(format!("netward-ssh-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "Host fixture-one fixture-two fixture-jump fixture-proxy
+  HostName machine.example.invalid
+  User observer
+  StrictHostKeyChecking no
+  VerifyHostKeyDNS yes
+  NoHostAuthenticationForLocalhost yes
+  ForwardAgent yes
+  ForwardX11 yes
+  GSSAPIDelegateCredentials yes
+  LocalForward 8080 localhost:80
+  RemoteForward 9000 localhost:90
+  DynamicForward 1080
+  ControlMaster auto
+  ControlPath /tmp/netward-fixture-socket
+  PermitLocalCommand yes
+  RemoteCommand echo replaced
+  IdentityFile /fixture/not-a-real-key
+Host fixture-one
+  Port 2201
+Host fixture-two
+  Port 2202
+Host fixture-jump
+  ProxyJump jump.example.invalid
+Host fixture-proxy
+  ProxyCommand false
+",
+        )
+        .unwrap();
+
+        for (alias, expected) in [("fixture-one", 2201), ("fixture-two", 2202)] {
+            let mut preflight = ssh_command();
+            preflight.args(["-G", "-F"]).arg(&path).args(["--", alias]);
+            let raw = command_output(&mut preflight, None, CONFIG_TIMEOUT)
+                .await
+                .unwrap();
+            let endpoint = parse_ssh_config(&raw).unwrap();
+            assert_eq!(endpoint.hostname, "machine.example.invalid");
+            assert_eq!(endpoint.port, expected);
+            assert_eq!(endpoint.user, "observer");
+
+            let actual = remote_command(alias, &endpoint);
+            let mut offline = Command::new(actual.as_std().get_program());
+            offline
+                .args(["-G", "-F"])
+                .arg(&path)
+                .args(actual.as_std().get_args());
+            let effective = command_output(&mut offline, None, CONFIG_TIMEOUT)
+                .await
+                .unwrap();
+            for line in [
+                "forwardagent no",
+                "forwardx11 no",
+                "gssapidelegatecredentials no",
+                "nohostauthenticationforlocalhost no",
+                "verifyhostkeydns false",
+                "clearallforwardings yes",
+                "controlmaster false",
+                "permitlocalcommand no",
+                "stricthostkeychecking true",
+                "requesttty false",
+                "tunnel false",
+                "updatehostkeys false",
+            ] {
+                assert!(effective.lines().any(|item| item == line), "{line}");
+            }
+            assert!(!effective
+                .lines()
+                .any(|item| item.starts_with("localforward ")
+                    || item.starts_with("remoteforward ")
+                    || item.starts_with("dynamicforward ")));
+            assert_eq!(actual.as_std().get_args().last().unwrap(), "sh -s");
+            let output = serde_json::to_string(&endpoint).unwrap();
+            assert!(!output.contains("not-a-real-key"));
+        }
+        for alias in ["fixture-jump", "fixture-proxy"] {
+            let mut preflight = ssh_command();
+            preflight.args(["-G", "-F"]).arg(&path).args(["--", alias]);
+            let raw = command_output(&mut preflight, None, CONFIG_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(
+                parse_ssh_config(&raw).unwrap_err(),
+                Status::ProxyUnsupported
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn openwrt_sections_keep_good_data_when_other_sections_fail() {
+        let mut snapshot = Snapshot::new(Target::Local);
+        decode(
+            &mut snapshot,
+            "\
+login banner
+NETWARD/1
+Linux
+NETWARD/1 platform 0
+fixture-host
+NETWARD/1 hostname 0
+observer
+NETWARD/1 user 0
+ID=openwrt
+NETWARD/1 os_release 0
+2: eth0@if7: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 192.0.2.100/24 scope global eth0
+NETWARD/1 interfaces 0
+default metric 10 nexthop via 192.0.2.2 dev eth1 nexthop via 192.0.2.3 dev eth2
+NETWARD/1 ipv4 0
+NETWARD/1 ipv6 69
+NETWARD/1 done
+",
+        );
+        assert_eq!(snapshot.execution, Status::Ok);
+        assert_eq!(snapshot.platform.data, Some("openwrt"));
+        assert_eq!(
+            snapshot.interfaces.data.as_ref().unwrap()[0].interface_name,
+            "eth0"
+        );
+        assert_eq!(snapshot.ipv6_routes.status, Status::Unsupported);
+        assert!(snapshot.ipv6_routes.data.is_none());
+        assert_eq!(snapshot.ipv4_routes.data.as_ref().unwrap().len(), 2);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["ipv4_routes"]["data"][0]["gateway_ip"], "192.0.2.2");
+        assert_eq!(json["ipv4_routes"]["data"][1]["gateway_ip"], "192.0.2.3");
+        assert!(json["ipv4_routes"]["data"][0].get("raw_line").is_none());
+        assert!(!snapshot.complete());
+    }
+
+    #[test]
+    fn macos_scoped_defaults_and_link_gateways_are_kept() {
+        let mut snapshot = Snapshot::new(Target::Local);
+        decode(
+            &mut snapshot,
+            "\
+NETWARD/1
+Darwin
+NETWARD/1 platform 0
+fixture-mac
+NETWARD/1 hostname 0
+observer
+NETWARD/1 user 0
+en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500
+  inet 192.0.2.100 netmask 0xffffff00
+  status: active
+NETWARD/1 interfaces 0
+Destination Gateway Flags Netif Expire
+NETWARD/1 ipv4 0
+Destination Gateway Flags Netif Expire
+default fe80::1%en0 UGcIg en0
+default fe80::1%utun2 UGcIg utun2
+default link#4 UCSIg utun3
+NETWARD/1 ipv6 0
+NETWARD/1 done
+",
+        );
+        assert!(snapshot.complete());
+        assert_eq!(snapshot.ipv4_routes.status, Status::Empty);
+        let routes = snapshot.ipv6_routes.data.unwrap();
+        assert_eq!(routes.len(), 3);
+        assert!(routes.iter().all(|route| route.is_default));
+        assert_eq!(routes[0].gateway_ip.as_deref(), Some("fe80::1"));
+        assert_eq!(routes[0].route_scope.as_deref(), Some("en0"));
+        assert_eq!(routes[1].gateway_zone.as_deref(), Some("utun2"));
+        assert_eq!(routes[1].interface_name.as_deref(), Some("utun2"));
+        assert_eq!(routes[2].gateway_link.as_deref(), Some("link#4"));
+    }
+
+    #[test]
+    fn missing_invalid_and_failed_are_distinct() {
+        let mut snapshot = Snapshot::new(Target::Local);
+        decode(
+            &mut snapshot,
+            "\
+NETWARD/1
+Linux
+NETWARD/1 platform 0
+NETWARD/1 interfaces 1
+malformed route
+NETWARD/1 ipv4 0
+NETWARD/1 ipv6 0
+NETWARD/1 done
+",
+        );
+        assert_eq!(snapshot.hostname.status, Status::Missing);
+        assert_eq!(snapshot.interfaces.status, Status::Error);
+        assert_eq!(snapshot.ipv4_routes.status, Status::InvalidOutput);
+        assert_eq!(snapshot.ipv6_routes.status, Status::Empty);
+        let mut unframed = Snapshot::new(Target::Local);
+        decode(&mut unframed, "Microsoft Windows [Version fixture]");
+        assert_eq!(unframed.execution, Status::InvalidOutput);
+        assert_eq!(unframed.interfaces.status, Status::Unavailable);
+    }
+}

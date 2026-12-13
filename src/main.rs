@@ -3,11 +3,13 @@ mod config;
 mod db;
 mod inventory;
 mod models;
+mod network_observation;
 mod probe;
 mod ssh_config;
 mod ssh_import;
 mod topology;
 mod web;
+mod workstation;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,6 +36,15 @@ struct Cli {
 enum Command {
     Init,
     Inventory,
+    /// Collect a read-only workstation snapshot from explicitly selected targets.
+    Workstation {
+        /// Inspect the machine running this CLI.
+        #[arg(long)]
+        local: bool,
+        /// Inspect one OpenSSH alias. Repeat to select more aliases.
+        #[arg(long = "ssh", value_name = "ALIAS")]
+        aliases: Vec<String>,
+    },
     Router,
     Vpn,
     Ssh {
@@ -78,15 +89,18 @@ enum ConfigCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv().ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+    if !matches!(cli.command, Command::Workstation { .. }) {
+        dotenvy::dotenv().ok();
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
+
     match cli.command {
         Command::Init => init_repo(&cli.repo).await,
         Command::Inventory => print_summary(&cli.repo, cli.json).await,
+        Command::Workstation { local, aliases } => workstation::run(local, aliases, cli.json).await,
         Command::Router => print_router_summary(&cli.repo, cli.json).await,
         Command::Vpn => print_vpn_summary(&cli.repo, cli.json).await,
         Command::Ssh { command } => match command {
