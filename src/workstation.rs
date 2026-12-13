@@ -1,7 +1,7 @@
 //! Operator CLI only. SSH configuration comes from OpenSSH on the invoking machine.
 use crate::network_observation::{
-    parse_interfaces, parse_os_release_id, parse_routes, ParsedInterface, ParsedRoute,
-    LINUX_NETWORK, MACOS_NETWORK,
+    parse_interface_observation, parse_os_release_id, parse_route_observation, ExcludedRows,
+    ParsedInterface, ParsedRoute, LINUX_ADDRESS_FALLBACK, LINUX_NETWORK, MACOS_NETWORK,
 };
 use crate::probe::{command_output, endpoint, safe_atom};
 use anyhow::{bail, Result};
@@ -37,6 +37,7 @@ enum Target {
 enum Status {
     Ok,
     Empty,
+    Partial,
     Missing,
     Unsupported,
     InvalidOutput,
@@ -79,17 +80,24 @@ impl Status {
 struct Section<T> {
     status: Status,
     data: Option<T>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    excluded_rows: ExcludedRows,
 }
 
 impl<T> Section<T> {
     fn unavailable(status: Status) -> Self {
-        Self { status, data: None }
+        Self {
+            status,
+            data: None,
+            excluded_rows: BTreeMap::new(),
+        }
     }
 
     fn observed(data: T, status: Status) -> Self {
         Self {
             status,
             data: Some(data),
+            excluded_rows: BTreeMap::new(),
         }
     }
 }
@@ -333,6 +341,7 @@ case "$platform" in
 Linux)
     section os_release sh -c '[ -r /etc/os-release ] || exit 44; cat /etc/os-release'
     {linux}
+    section interface_addresses sh -c '{LINUX_ADDRESS_FALLBACK} 2>/dev/null'
     ;;
 Darwin)
     {macos}
@@ -445,28 +454,46 @@ fn decode(snapshot: &mut Snapshot, output: &str) {
         return;
     }
     let macos = snapshot.platform.data == Some("macos");
-    snapshot.interfaces = section(&frames, "interfaces", |data| {
-        parse_interfaces(data, macos)
-            .ok()
-            .map(|items| (items, Status::Ok))
-    });
+    snapshot.interfaces = match frames.get("interfaces") {
+        Some((Status::Ok, data)) => {
+            let fallback = frames
+                .get("interface_addresses")
+                .filter(|(status, _)| *status == Status::Ok)
+                .map_or("", |(_, data)| data.as_str());
+            let (items, invalid) = parse_interface_observation(data, macos, fallback);
+            if items.is_empty() {
+                Section::unavailable(Status::InvalidOutput)
+            } else {
+                observation(items, BTreeMap::from([("invalid_address", invalid)]))
+            }
+        }
+        _ => section(&frames, "interfaces", |_| None),
+    };
     for (name, family, target) in [
         ("ipv4", "ipv4", &mut snapshot.ipv4_routes),
         ("ipv6", "ipv6", &mut snapshot.ipv6_routes),
     ] {
-        *target = section(&frames, name, |data| {
-            parse_routes(data, family, macos).ok().map(|items| {
-                let status = if items.is_empty() {
-                    Status::Empty
-                } else {
-                    Status::Ok
-                };
-                (items, status)
-            })
-        });
+        *target = match frames.get(name) {
+            Some((Status::Ok, data)) => match parse_route_observation(data, family, macos) {
+                Ok((routes, excluded)) => observation(routes, excluded),
+                Err(_) => Section::unavailable(Status::InvalidOutput),
+            },
+            _ => section(&frames, name, |_| None),
+        };
     }
 }
 
+fn observation<T>(items: Vec<T>, mut excluded: ExcludedRows) -> Section<Vec<T>> {
+    excluded.retain(|_, count| *count > 0);
+    let mut section = match (items.is_empty(), excluded.is_empty()) {
+        (true, false) => Section::unavailable(Status::InvalidOutput),
+        (false, false) => Section::observed(items, Status::Partial),
+        (true, true) => Section::observed(items, Status::Empty),
+        (false, true) => Section::observed(items, Status::Ok),
+    };
+    section.excluded_rows = excluded;
+    section
+}
 fn print_snapshot(snapshot: &Snapshot) {
     match &snapshot.target {
         Target::Local => println!("Local workstation"),
@@ -499,10 +526,15 @@ fn print_snapshot(snapshot: &Snapshot) {
         snapshot.os_release_id.status, snapshot.os_release_id.data
     );
     println!("  Interfaces {:?}", snapshot.interfaces.status);
+    print_excluded(&snapshot.interfaces.excluded_rows);
     for interface in snapshot.interfaces.data.iter().flatten() {
         println!(
-            "    {:?} address={:?} admin_up={:?} link={:?}",
-            interface.interface_name, interface.ip_cidr, interface.admin_up, interface.link_state
+            "    {:?} address={:?} peer={:?} admin_up={:?} link={:?}",
+            interface.interface_name,
+            interface.ip_cidr,
+            interface.peer_cidr,
+            interface.admin_up,
+            interface.link_state
         );
     }
     for (family, routes) in [
@@ -510,18 +542,29 @@ fn print_snapshot(snapshot: &Snapshot) {
         ("IPv6", &snapshot.ipv6_routes),
     ] {
         println!("  {family} routes {:?}", routes.status);
+        print_excluded(&routes.excluded_rows);
         for route in routes.data.iter().flatten() {
             println!(
-                "    {:?} gateway={:?} zone={:?} interface={:?} scope={:?} table={:?} metric={:?}",
+                "    {:?} gateway={:?} zone={:?} interface={:?} scope={:?} table={:?} metric={:?} kind={:?} flags={:?} expires={:?} from={:?}",
                 route.destination,
                 route.gateway_ip.as_ref().or(route.gateway_link.as_ref()),
                 route.gateway_zone,
                 route.interface_name,
                 route.route_scope,
                 route.table_name,
-                route.metric
+                route.metric,
+                route.route_kind,
+                route.flags,
+                route.expires_in_seconds,
+                route.source_selector,
             );
         }
+    }
+}
+
+fn print_excluded(rows: &ExcludedRows) {
+    for (reason, count) in rows {
+        println!("    Excluded {count} ({reason})");
     }
 }
 
@@ -727,5 +770,172 @@ NETWARD/1 done
         decode(&mut unframed, "Microsoft Windows [Version fixture]");
         assert_eq!(unframed.execution, Status::InvalidOutput);
         assert_eq!(unframed.interfaces.status, Status::Unavailable);
+    }
+
+    #[test]
+    fn busybox_text_recovers_addresses_and_keeps_ipv6_anycast() {
+        let mut snapshot = Snapshot::new(Target::Local);
+        decode(
+            &mut snapshot,
+            "\
+NETWARD/1
+Linux
+NETWARD/1 platform 0
+fixture-router
+NETWARD/1 hostname 0
+observer
+NETWARD/1 user 0
+ID=openwrt
+NETWARD/1 os_release 0
+2: lan@if7: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP
+    inet6 fe80::10%lan/64 scope link
+    inet6 2001:db8:1::10 scope global
+3: wan: <POINTOPOINT,UP> mtu 1500 state UP
+    inet 192.0.2.10 peer 192.0.2.11/24 scope global wan
+4: spare: <BROADCAST> mtu 1500 state DOWN
+NETWARD/1 interfaces 0
+2: lan    inet6 2001:db8:1::10/64 scope global
+3: wan    inet6 2001:db8:1::10/128 scope global
+NETWARD/1 interface_addresses 0
+default via 192.0.2.11 dev wan
+NETWARD/1 ipv4 0
+default from 2001:db8:1::/64 via fe80::1 dev wan metric 512
+anycast 2001:db8:1:: dev lan table local metric 0
+anycast fe80:: dev lan table local proto kernel metric 0
+local 2001:db8:1::10 dev lan table local metric 0
+multicast ff00::/8 dev lan table local metric 256
+unreachable 2001:db8:2::/64 dev lo metric 1024
+NETWARD/1 ipv6 0
+NETWARD/1 done
+",
+        );
+        assert!(snapshot.complete());
+        let interfaces = snapshot.interfaces.data.unwrap();
+        assert_eq!(interfaces.len(), 4);
+        assert_eq!(interfaces[0].ip_cidr.as_deref(), Some("fe80::10/64"));
+        assert_eq!(interfaces[1].ip_cidr.as_deref(), Some("2001:db8:1::10/64"));
+        assert_eq!(interfaces[2].ip_cidr.as_deref(), Some("192.0.2.10/32"));
+        assert_eq!(interfaces[2].peer_cidr.as_deref(), Some("192.0.2.11/24"));
+        assert_eq!(interfaces[3].interface_name, "spare");
+        assert!(interfaces[3].ip_cidr.is_none());
+        let routes = snapshot.ipv6_routes.data.unwrap();
+        assert_eq!(routes.len(), 6);
+        assert_eq!(
+            routes[0].source_selector.as_deref(),
+            Some("2001:db8:1::/64")
+        );
+        let anycast = &routes[1..3];
+        assert!(anycast
+            .iter()
+            .all(|route| route.route_kind.as_deref() == Some("anycast")
+                && route.table_name.as_deref() == Some("local")
+                && !route.is_default));
+    }
+
+    #[test]
+    fn macos_preserves_link_info_and_counts_unparsed_rows() {
+        let (routes, excluded) = parse_route_observation(
+            "\
+Routing tables
+
+Internet6:
+Destination Gateway Flags Netif Expire
+2001:db8::10 2:0:0:0:0:1 UHLWI en0 251
+fe80::4%utun9 link#12 UHLWI utun9
+malformed link#12 UHLWI utun9
+short-row
+",
+            "ipv6",
+            true,
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].flags.as_deref(), Some("UHLWI"));
+        assert_eq!(routes[0].gateway_link.as_deref(), Some("2:0:0:0:0:1"));
+        assert_eq!(routes[0].expires_in_seconds, Some(251));
+        assert_eq!(routes[1].route_scope.as_deref(), Some("utun9"));
+        assert_eq!(excluded.get("unrecognized_destination"), Some(&1));
+        assert_eq!(excluded.get("missing_route_columns"), Some(&1));
+        let section = observation(routes, excluded);
+        assert_eq!(section.status, Status::Partial);
+        assert_eq!(
+            serde_json::to_value(section).unwrap()["excluded_rows"]["missing_route_columns"],
+            1
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "reads live macOS routes; prints aggregate counts only"]
+    async fn macos_same_sample_route_completeness() {
+        use std::collections::BTreeSet;
+
+        let output = collect_output(&mut Target::Local, &collection_script())
+            .await
+            .unwrap();
+        let native = frames(&output).unwrap();
+        let mut snapshot = Snapshot::new(Target::Local);
+        decode(&mut snapshot, &output);
+        let interfaces = snapshot.interfaces.data.as_ref().unwrap();
+        let interfaces = interfaces
+            .iter()
+            .map(|item| &item.interface_name)
+            .collect::<BTreeSet<_>>();
+        println!("macOS unique interfaces: {}", interfaces.len());
+        for (name, parsed) in [
+            ("ipv4", snapshot.ipv4_routes),
+            ("ipv6", snapshot.ipv6_routes),
+        ] {
+            let (_, raw) = &native[name];
+            let mut lines = raw
+                .lines()
+                .skip_while(|line| !line.starts_with("Destination"));
+            let header = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+            let iface_column = header.iter().position(|&word| word == "Netif").unwrap();
+            let flags_column = header.iter().position(|&word| word == "Flags").unwrap();
+            let mut native_defaults = BTreeMap::new();
+            let mut link_info_rows = 0;
+            let native_rows = lines
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>();
+            for line in &native_rows {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                link_info_rows += usize::from(fields[flags_column].contains('L'));
+                if fields[0] == "default" {
+                    *native_defaults.entry(fields[iface_column]).or_insert(0) += 1;
+                }
+            }
+            let routes = parsed.data.unwrap();
+            let mut defaults = BTreeMap::new();
+            for route in routes.iter().filter(|route| route.is_default) {
+                *defaults
+                    .entry(route.interface_name.as_deref().unwrap())
+                    .or_insert(0) += 1;
+            }
+            let excluded = parsed.excluded_rows.values().sum::<usize>();
+            println!("{name}: native={}, CLI={}, link info={link_info_rows}, defaults={}, excluded={excluded}",
+                native_rows.len(), routes.len(), native_defaults.values().sum::<usize>());
+            assert_eq!(parsed.status, Status::Ok);
+            assert_eq!(excluded, 0);
+            assert_eq!(native_rows.len(), routes.len());
+            assert!(native_rows
+                .iter()
+                .zip(&routes)
+                .all(|(line, route)| *line == route.raw_line));
+            assert!(
+                defaults == native_defaults,
+                "default interface counts differ"
+            );
+            assert_eq!(
+                link_info_rows,
+                routes
+                    .iter()
+                    .filter(|route| route
+                        .flags
+                        .as_deref()
+                        .is_some_and(|flags| flags.contains('L')))
+                    .count()
+            );
+        }
     }
 }

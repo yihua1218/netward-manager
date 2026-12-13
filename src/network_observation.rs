@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub(crate) const LINUX_NETWORK: [&str; 3] = [
@@ -10,11 +11,14 @@ pub(crate) const LINUX_NETWORK: [&str; 3] = [
 
 pub(crate) const MACOS_NETWORK: [&str; 3] =
     ["ifconfig -a", "netstat -rn -f inet", "netstat -rn -f inet6"];
+pub(crate) const LINUX_ADDRESS_FALLBACK: &str = "ip -o address show";
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ParsedInterface {
     pub(crate) interface_name: String,
     pub(crate) ip_cidr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_cidr: Option<String>,
     pub(crate) mac_address: Option<String>,
     pub(crate) ip_family: Option<String>,
     pub(crate) network_cidr: Option<String>,
@@ -39,6 +43,12 @@ pub(crate) struct ParsedRoute {
     #[serde(skip)]
     pub(crate) gateway_mac: Option<String>,
     pub(crate) route_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flags: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_selector: Option<String>,
     #[serde(skip)]
     pub(crate) raw_line: String,
 }
@@ -80,25 +90,46 @@ pub(crate) fn parse_network(
 }
 
 pub(crate) fn parse_interfaces(output: &str, macos: bool) -> Result<Vec<ParsedInterface>> {
+    let (interfaces, invalid) = parse_interface_observation(output, macos, "");
+    if invalid > 0 || interfaces.is_empty() {
+        return Err(anyhow!("unsupported"));
+    }
+    Ok(interfaces)
+}
+
+pub(crate) fn parse_interface_observation(
+    output: &str,
+    macos: bool,
+    fallback: &str,
+) -> (Vec<ParsedInterface>, usize) {
+    struct Address {
+        cidr: String,
+        peer: Option<String>,
+        family: String,
+        source: String,
+    }
+
     let mut result = Vec::new();
+    let mut invalid = 0;
     let mut current: Option<ParsedInterface> = None;
-    let mut addresses = Vec::<(String, String, String)>::new();
+    let mut addresses = Vec::new();
     fn flush(
         result: &mut Vec<ParsedInterface>,
         current: &mut Option<ParsedInterface>,
-        addresses: &mut Vec<(String, String, String)>,
+        addresses: &mut Vec<Address>,
     ) {
         if let Some(iface) = current.take() {
             if addresses.is_empty() {
                 result.push(iface);
                 return;
             }
-            for (ip, family, source) in addresses.drain(..) {
+            for address in addresses.drain(..) {
                 result.push(ParsedInterface {
-                    network_cidr: network_cidr(&ip),
-                    ip_cidr: Some(ip),
-                    ip_family: Some(family),
-                    address_source: Some(source),
+                    network_cidr: network_cidr(&address.cidr),
+                    ip_cidr: Some(address.cidr),
+                    peer_cidr: address.peer,
+                    ip_family: Some(address.family),
+                    address_source: Some(address.source),
                     ..iface.clone()
                 });
             }
@@ -133,6 +164,7 @@ pub(crate) fn parse_interfaces(output: &str, macos: bool) -> Result<Vec<ParsedIn
                 interface_name: name.into(),
                 interface_kind: Some(interface_kind(name)),
                 ip_cidr: None,
+                peer_cidr: None,
                 mac_address: None,
                 ip_family: None,
                 network_cidr: None,
@@ -161,46 +193,75 @@ pub(crate) fn parse_interfaces(output: &str, macos: bool) -> Result<Vec<ParsedIn
             }
             Some("inet" | "inet6") => {
                 let family = if parts[0] == "inet" { "ipv4" } else { "ipv6" };
-                let mut ip = parts
-                    .get(1)
-                    .ok_or_else(|| anyhow!("unsupported"))?
-                    .split('%')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                if macos {
-                    let prefix = if family == "ipv4" {
-                        token_after(&parts, "netmask")
-                            .and_then(|mask| mask.strip_prefix("0x"))
-                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                            .filter(|mask| mask.trailing_zeros() + mask.count_ones() == 32)
-                            .map(u32::count_ones)
-                    } else {
-                        token_after(&parts, "prefixlen").and_then(|value| value.parse().ok())
-                    };
-                    ip = format!("{ip}/{}", prefix.ok_or_else(|| anyhow!("unsupported"))?);
-                }
-                if network_cidr(&ip).is_none() {
-                    return Err(anyhow!("unsupported"));
-                }
-                addresses.push((
-                    ip,
-                    family.into(),
-                    if macos {
+                let parsed = address_cidr(&parts, macos).or_else(|| {
+                    let local = address_host(parts.get(1)?);
+                    let mut candidates = fallback.lines().filter_map(|line| {
+                        let (name, address) =
+                            line.split_once(": ")?.1.split_once(char::is_whitespace)?;
+                        let fields = address.split_whitespace().collect::<Vec<_>>();
+                        (name.split('@').next()? == iface.interface_name
+                            && fields.first() == parts.first()
+                            && address_host(fields.get(1)?) == local)
+                            .then(|| address_cidr(&fields, false))
+                            .flatten()
+                    });
+                    let value = candidates.next()?;
+                    candidates
+                        .all(|candidate| candidate == value)
+                        .then_some(value)
+                });
+                let Some((cidr, peer)) = parsed else {
+                    invalid += 1;
+                    continue;
+                };
+                addresses.push(Address {
+                    cidr,
+                    peer,
+                    family: family.into(),
+                    source: if macos {
                         "unknown".into()
                     } else {
                         address_source(trimmed)
                     },
-                ));
+                });
             }
             _ => {}
         }
     }
     flush(&mut result, &mut current, &mut addresses);
-    if result.is_empty() {
-        return Err(anyhow!("unsupported"));
-    }
-    Ok(result)
+    (result, invalid)
+}
+
+fn address_host(value: &str) -> &str {
+    value.split(['%', '/']).next().unwrap_or_default()
+}
+
+fn address_cidr(parts: &[&str], macos: bool) -> Option<(String, Option<String>)> {
+    let value = *parts.get(1)?;
+    let host = address_host(value);
+    let mut peer = None;
+    let prefix = if macos && parts[0] == "inet" {
+        let mask = token_after(parts, "netmask")?.strip_prefix("0x")?;
+        let mask = u32::from_str_radix(mask, 16).ok()?;
+        (mask.trailing_zeros() + mask.count_ones() == 32).then(|| mask.count_ones())?
+    } else if macos {
+        token_after(parts, "prefixlen")?.parse().ok()?
+    } else if let Some((_, prefix)) = value.split_once('/') {
+        prefix.split('%').next()?.parse().ok()?
+    } else {
+        let peer_address = token_after(parts, "peer")?;
+        let (_, peer_prefix) = peer_address.split_once('/')?;
+        let peer_address = format!("{}/{}", address_host(peer_address), peer_prefix);
+        network_cidr(&peer_address)?;
+        peer = Some(peer_address);
+        match host.parse::<IpAddr>().ok()? {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }
+    };
+    let cidr = format!("{host}/{prefix}");
+    network_cidr(&cidr)?;
+    Some((cidr, peer))
 }
 
 fn linux_route_lines(output: &str) -> Vec<String> {
@@ -237,19 +298,24 @@ fn linux_route_lines(output: &str) -> Vec<String> {
 }
 
 pub(crate) fn parse_routes(output: &str, family: &str, macos: bool) -> Result<Vec<ParsedRoute>> {
-    let parsed = parse_route_table(output, family, macos);
-    if !macos && !output.trim().is_empty() && parsed.is_empty() {
+    let (routes, excluded) = parse_route_observation(output, family, macos)?;
+    if !excluded.is_empty() {
         return Err(anyhow!("unsupported"));
     }
-    if macos && !output.lines().any(|line| line.starts_with("Destination")) {
-        return Err(anyhow!("unsupported"));
-    }
-    Ok(parsed)
+    Ok(routes)
 }
 
-fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute> {
+pub(crate) type ExcludedRows = BTreeMap<&'static str, usize>;
+
+pub(crate) fn parse_route_observation(
+    output: &str,
+    family: &str,
+    macos: bool,
+) -> Result<(Vec<ParsedRoute>, ExcludedRows)> {
     let mut routes = Vec::new();
+    let mut excluded = BTreeMap::new();
     let mut iface_col = None;
+    let mut expires_col = None;
     let lines = if macos {
         output.lines().map(str::to_string).collect()
     } else {
@@ -262,13 +328,19 @@ fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute
         };
         if macos && first == "Destination" {
             iface_col = fields.iter().position(|field| *field == "Netif");
+            expires_col = fields.iter().position(|field| *field == "Expire");
+            continue;
+        }
+        if macos && matches!(raw.trim(), "Routing tables" | "Internet:" | "Internet6:") {
             continue;
         }
         let (destination, gateway, interface, scope, metric, kind) = if macos {
             let Some(iface) = iface_col.and_then(|column| fields.get(column)) else {
+                *excluded.entry("missing_route_columns").or_default() += 1;
                 continue;
             };
             let Some(gateway) = fields.get(1) else {
+                *excluded.entry("missing_route_columns").or_default() += 1;
                 continue;
             };
             let scoped = fields.get(2).is_some_and(|flags| flags.contains('I'))
@@ -292,6 +364,8 @@ fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute
                     | "local"
                     | "broadcast"
                     | "multicast"
+                    | "anycast"
+                    | "unicast"
             );
             let destination = if typ {
                 fields.get(1).copied().unwrap_or_default()
@@ -317,6 +391,7 @@ fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute
         let legacy_macos_v4 =
             macos && !base.is_empty() && base.split('.').all(|part| part.parse::<u8>().is_ok());
         if destination != "default" && base.parse::<IpAddr>().is_err() && !legacy_macos_v4 {
+            *excluded.entry("unrecognized_destination").or_default() += 1;
             continue;
         }
         let gateway_ip = gateway
@@ -336,12 +411,22 @@ fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute
             interface_name: interface.map(str::to_string),
             ip_family: family.into(),
             destination: destination.into(),
-            is_default: matches!(destination, "default" | "0.0.0.0/0" | "::/0"),
+            is_default: kind != Some("anycast")
+                && matches!(destination, "default" | "0.0.0.0/0" | "::/0"),
             gateway_ip,
             gateway_zone,
             gateway_link,
             gateway_mac: None,
             route_kind: kind.map(str::to_string),
+            flags: macos
+                .then(|| fields.get(2).map(|flags| flags.to_string()))
+                .flatten(),
+            expires_in_seconds: expires_col.and_then(|col| fields.get(col)?.parse().ok()),
+            source_selector: if macos {
+                None
+            } else {
+                token_after(&fields, "from").map(str::to_string)
+            },
             raw_line: raw.clone(),
             route_scope: scope.map(str::to_string),
             table_name: if macos {
@@ -352,7 +437,10 @@ fn parse_route_table(output: &str, family: &str, macos: bool) -> Vec<ParsedRoute
             metric,
         });
     }
-    routes
+    if macos && iface_col.is_none() {
+        return Err(anyhow!("unsupported"));
+    }
+    Ok((routes, excluded))
 }
 
 fn route_gateway<'a>(fields: &[&'a str]) -> Option<&'a str> {

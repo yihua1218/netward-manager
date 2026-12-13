@@ -18,11 +18,20 @@ OpenSSH 使用操作員本機的設定及驗證方式，包括本機 SSH agent�
 
 Linux／OpenWrt 目標需提供支援 address 和雙棧路由表的 `ip`，macOS 目標需提供 `ifconfig` 與 `netstat`。共用解析器讀取觀測到的路由表，部分平台或工具版本可能回報不支援或輸出格式錯誤。Windows 作為發起端或原生目標目前未支援。Windows SSH 若無相容的 `sh`，會回報採集失敗，無法產生 Windows 介面或路由證據。
 
+Linux／OpenWrt 以多行 `ip address` 保留全部介面，並用 `ip -o address show` 的相同介面、位址族及本機位址補齊可唯一確認的位址資料。點對點連線的本機位址和 peer prefix 各自保留。IPv6 `anycast` 以原有型別及路由表保留，預設路由統計排除 anycast。
+
+macOS 保留 netstat 的路由旗標與可解析的到期秒數。含 `L` 的路由列和其 link-layer gateway 照原表保留。輸出若有無法解析的列，CLI 以 `excluded_rows` 顯示原因及筆數。有可用資料時狀態為 `partial`，整節無可用資料時為 `invalid_output`。路由表的欄位標題、家族標題與空白列屬於表格排版。
+
 ### CLI 驗證
 
 - 本機 macOS 透過 CLI 實測 JSON 和文字輸出，介面、IPv4 與 IPv6 路由三節均成功，兩種位址族皆保有多筆預設路由。
 - 離線 OpenSSH fixture 經 `ssh -G` 驗證同 HostName 不同埠的解析、拒絕 proxy 設定和 SSH 安全選項。Linux／OpenWrt 與 macOS 的解析 fixture 涵蓋單節失敗、空表、缺失、格式錯誤、multipath、scoped default 和 on-link gateway。
-- 真機 SSH 驗收由已獲授權的操作員執行 `--ssh server --ssh build`。每站分別檢查 `execution`、`endpoint.port`、觀測到的執行帳號及三個網路分節，再核對各筆預設路由。此驗收尚未執行。
+- 真機 SSH 驗收由已獲授權的操作員執行 `--ssh server --ssh build`，逐站核對 `execution`、`endpoint.port`、執行帳號及三個網路分節。協調者已完成 `c19233b65` 的兩站對照，本次複查使用本機與合成資料。
+
+### 路由完整性複查
+
+- macOS 將本次 CLI 取得的原始回應在程序內同份逐列核對。IPv4 原生 18／CLI 18，IPv6 原生 81／CLI 81，兩節各排除 0 筆。29 個唯一介面，IPv4 2 筆及 IPv6 10 筆預設路由的介面及重複次數一致。IPv6 的 17 筆 `L` 列全數保留，IPv4 同份採樣沒有 `L` 列。先前回報的原生 36／85 未在這份採樣重現，無法追溯舊差額的類別。
+- 協調者提供的 DIR-2660 原生彙總指出，舊版 IPv6 缺少 `local` 表內 12 筆 anycast，使全表由 55 筆少為 43 筆。此類型已加入解析及合成回歸。BusyBox 介面 fallback、peer prefix 和無位址介面也有合成回歸。新版 DIR-2660 實機整合由協調者驗證。
 
 ## 操作入口
 
