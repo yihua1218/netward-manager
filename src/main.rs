@@ -44,6 +44,9 @@ enum Command {
         /// Inspect one OpenSSH alias. Repeat to select more aliases.
         #[arg(long = "ssh", value_name = "ALIAS")]
         aliases: Vec<String>,
+        /// Inspect one OpenSSH alias using the Windows collector directly.
+        #[arg(long = "windows-ssh", value_name = "ALIAS")]
+        windows_aliases: Vec<String>,
     },
     Router,
     Vpn,
@@ -100,7 +103,11 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Init => init_repo(&cli.repo).await,
         Command::Inventory => print_summary(&cli.repo, cli.json).await,
-        Command::Workstation { local, aliases } => workstation::run(local, aliases, cli.json).await,
+        Command::Workstation {
+            local,
+            aliases,
+            windows_aliases,
+        } => workstation::run(local, aliases, windows_aliases, cli.json).await,
         Command::Router => print_router_summary(&cli.repo, cli.json).await,
         Command::Vpn => print_vpn_summary(&cli.repo, cli.json).await,
         Command::Ssh { command } => match command {

@@ -1,4 +1,6 @@
 //! Operator CLI only. SSH configuration comes from OpenSSH on the invoking machine.
+mod windows;
+
 use crate::network_observation::{
     parse_interface_observation, parse_os_release_id, parse_route_observation, ExcludedRows,
     ParsedInterface, ParsedRoute, LINUX_ADDRESS_FALLBACK, LINUX_NETWORK, MACOS_NETWORK,
@@ -131,6 +133,8 @@ struct Snapshot {
     interfaces: Section<Vec<ParsedInterface>>,
     ipv4_routes: Section<Vec<ParsedRoute>>,
     ipv6_routes: Section<Vec<ParsedRoute>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows: Option<windows::Details>,
 }
 
 impl Snapshot {
@@ -148,6 +152,7 @@ impl Snapshot {
             interfaces: Section::unavailable(Status::Unavailable),
             ipv4_routes: Section::unavailable(Status::Unavailable),
             ipv6_routes: Section::unavailable(Status::Unavailable),
+            windows: None,
         }
     }
 
@@ -163,33 +168,42 @@ impl Snapshot {
         ]
         .into_iter()
         .all(Status::successful)
+            && self.windows.as_ref().is_none_or(windows::Details::complete)
     }
 }
 
-pub(crate) async fn run(local: bool, aliases: Vec<String>, json: bool) -> Result<()> {
-    if !local && aliases.is_empty() {
-        bail!("select --local or at least one --ssh ALIAS");
+pub(crate) async fn run(
+    local: bool,
+    aliases: Vec<String>,
+    windows_aliases: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    if !local && aliases.is_empty() && windows_aliases.is_empty() {
+        bail!("select --local, --ssh ALIAS or --windows-ssh ALIAS");
     }
-    if aliases.iter().any(|alias| !safe_atom(alias)) {
+    if aliases
+        .iter()
+        .chain(&windows_aliases)
+        .any(|alias| !safe_atom(alias))
+    {
         bail!("SSH aliases may contain only ASCII letters, digits, dots, underscores and hyphens and cannot start with a hyphen");
     }
 
     let script = collection_script();
     let mut snapshots = Vec::new();
     if local {
-        snapshots.push(collect(Target::Local, &script).await);
+        snapshots.push(collect_local(&script).await);
     }
-    for alias in aliases {
-        snapshots.push(
-            collect(
-                Target::Ssh {
-                    alias,
-                    endpoint: None,
-                },
-                &script,
-            )
-            .await,
-        );
+    for (targets, force_windows) in [(aliases, false), (windows_aliases, true)] {
+        for alias in targets {
+            let mut snapshot = Snapshot::new(Target::Ssh {
+                alias,
+                endpoint: None,
+            });
+            collect_ssh(&mut snapshot, &script, force_windows).await;
+            snapshot.finished_at = Utc::now();
+            snapshots.push(snapshot);
+        }
     }
 
     if json {
@@ -272,26 +286,38 @@ fn parse_ssh_config(output: &str) -> std::result::Result<SshEndpoint, Status> {
     })
 }
 
-fn remote_command(alias: &str, target: &SshEndpoint) -> Command {
+#[derive(Clone, Copy)]
+enum RemoteProbe {
+    Unix,
+    Platform,
+    Windows,
+}
+
+fn remote_command(alias: &str, target: &SshEndpoint, probe: RemoteProbe) -> Command {
     let mut command = ssh_command();
     command
         .args(["-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o"])
         .arg(format!("HostName={}", target.hostname))
         .arg("-p")
         .arg(target.port.to_string())
-        .args(["-l", &target.user, "--", alias, "sh -s"]);
+        .args(["-l", &target.user, "--", alias]);
+    match probe {
+        RemoteProbe::Unix => command.arg("sh -s"),
+        RemoteProbe::Platform => command.arg("uname -s"),
+        RemoteProbe::Windows => command.arg(windows::encoded_command()),
+    };
     command
 }
 
-async fn collect(target: Target, script: &str) -> Snapshot {
-    let mut snapshot = Snapshot::new(target);
-    let result = collect_output(&mut snapshot.target, script).await;
+async fn collect_local(script: &str) -> Snapshot {
+    let mut snapshot = Snapshot::new(Target::Local);
+    let result = collect_local_output(script).await;
     snapshot.finished_at = Utc::now();
     match result {
         Ok(output) => decode(&mut snapshot, &output),
         Err(status) => {
             snapshot.execution = status;
-            if matches!(snapshot.target, Target::Local) && cfg!(windows) {
+            if cfg!(windows) {
                 snapshot.platform = Section::observed("windows", Status::Unsupported);
             }
         }
@@ -299,39 +325,97 @@ async fn collect(target: Target, script: &str) -> Snapshot {
     snapshot
 }
 
-async fn collect_output(target: &mut Target, script: &str) -> std::result::Result<String, Status> {
+async fn collect_local_output(script: &str) -> std::result::Result<String, Status> {
     if !cfg!(unix) {
         return Err(Status::Unsupported);
     }
-    let (mut command, time_limit) = match target {
-        Target::Local => {
-            let mut command = Command::new("/bin/sh");
-            command
-                .arg("-s")
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-            (command, LOCAL_TIMEOUT)
-        }
-        Target::Ssh { alias, endpoint } => {
-            let config = command_output(
-                ssh_command().args(["-G", "--", alias]),
-                None,
-                CONFIG_TIMEOUT,
-            )
-            .await
-            .map_err(|error| match Status::from_process_error(error) {
-                Status::Error => Status::ConfigurationError,
-                status => status,
-            })?;
-            let resolved = parse_ssh_config(&config)?;
-            let command = remote_command(alias, &resolved);
-            *endpoint = Some(resolved);
-            (command, SSH_TIMEOUT)
-        }
-    };
-    command_output(&mut command, Some(script), time_limit)
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-s")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    command_output(&mut command, Some(script), LOCAL_TIMEOUT)
         .await
         .map_err(Status::from_process_error)
+}
+
+async fn resolve_ssh(alias: &str) -> std::result::Result<SshEndpoint, Status> {
+    if !cfg!(unix) {
+        return Err(Status::Unsupported);
+    }
+    let config = command_output(
+        ssh_command().args(["-G", "--", alias]),
+        None,
+        CONFIG_TIMEOUT,
+    )
+    .await
+    .map_err(|error| match Status::from_process_error(error) {
+        Status::Error => Status::ConfigurationError,
+        status => status,
+    })?;
+    parse_ssh_config(&config)
+}
+
+fn windows_uname(output: &str) -> bool {
+    let name = output.trim();
+    name == "Windows_NT"
+        || ["MINGW32_NT-", "MINGW64_NT-", "MSYS_NT-", "CYGWIN_NT-"]
+            .into_iter()
+            .any(|prefix| name.starts_with(prefix) && safe_atom(name))
+}
+
+async fn collect_ssh(snapshot: &mut Snapshot, script: &str, force_windows: bool) {
+    let Target::Ssh { alias, endpoint } = &mut snapshot.target else {
+        unreachable!()
+    };
+    let alias = alias.clone();
+    let resolved = match resolve_ssh(&alias).await {
+        Ok(resolved) => resolved,
+        Err(status) => {
+            snapshot.execution = status;
+            return;
+        }
+    };
+    let mut unix = remote_command(&alias, &resolved, RemoteProbe::Unix);
+    let mut platform = remote_command(&alias, &resolved, RemoteProbe::Platform);
+    let mut powershell = remote_command(&alias, &resolved, RemoteProbe::Windows);
+    *endpoint = Some(resolved);
+    let mut confirmed_windows = false;
+    if !force_windows {
+        match command_output(&mut unix, Some(script), SSH_TIMEOUT).await {
+            Ok(output) => {
+                decode(snapshot, &output);
+                confirmed_windows = snapshot.platform.data == Some("windows");
+                if !confirmed_windows && snapshot.execution != Status::InvalidOutput {
+                    return;
+                }
+            }
+            Err(error) => {
+                snapshot.execution = Status::from_process_error(error);
+                if !matches!(
+                    snapshot.execution,
+                    Status::Error | Status::InvalidOutput | Status::Unsupported
+                ) {
+                    return;
+                }
+            }
+        }
+        if !confirmed_windows
+            && !command_output(&mut platform, None, SSH_TIMEOUT)
+                .await
+                .is_ok_and(|output| windows_uname(&output))
+        {
+            return;
+        }
+    }
+    snapshot.platform = Section::unavailable(Status::Unavailable);
+    match command_output(&mut powershell, None, SSH_TIMEOUT).await {
+        Ok(output) => windows::decode(snapshot, &output),
+        Err(error) => snapshot.execution = Status::from_process_error(error),
+    }
+    if !force_windows && snapshot.platform.data.is_none() {
+        snapshot.platform = Section::observed("windows", Status::Ok);
+    }
 }
 
 fn collection_script() -> String {
@@ -441,6 +525,7 @@ fn decode(snapshot: &mut Snapshot, output: &str) {
     snapshot.platform = section(&frames, "platform", |data| {
         Some(match data.trim() {
             "Darwin" => ("macos", Status::Ok),
+            name if windows_uname(name) => ("windows", Status::Unsupported),
             "Linux" => {
                 snapshot.os_release_id = section(&frames, "os_release", |data| {
                     parse_os_release_id(data)
@@ -556,6 +641,9 @@ fn print_snapshot(snapshot: &Snapshot) {
         "  OS release {:?} {:?}",
         snapshot.os_release_id.status, snapshot.os_release_id.data
     );
+    if let Some(details) = &snapshot.windows {
+        details.print();
+    }
     println!("  Interfaces {:?}", snapshot.interfaces.status);
     print_excluded(&snapshot.interfaces.excluded_rows);
     for interface in snapshot.interfaces.data.iter().flatten() {
@@ -567,6 +655,12 @@ fn print_snapshot(snapshot: &Snapshot) {
             interface.admin_up,
             interface.link_state
         );
+        if let Some(index) = interface.interface_index {
+            println!(
+                "      index={index} family={:?} interface_metric={:?} adapter={:?}",
+                interface.ip_family, interface.interface_metric, interface.adapter_status
+            );
+        }
     }
     for (family, routes) in [
         ("IPv4", &snapshot.ipv4_routes),
@@ -600,6 +694,12 @@ fn print_snapshot(snapshot: &Snapshot) {
                 route.expires_in_seconds,
                 route.source_selector,
             );
+            if let Some(index) = route.interface_index {
+                println!(
+                    "      index={index} interface_metric={:?}",
+                    route.interface_metric
+                );
+            }
         }
     }
 }
@@ -613,6 +713,20 @@ fn print_excluded(rows: &ExcludedRows) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_detection_requires_a_recognized_uname() {
+        assert!(windows_uname("Windows_NT\r\n"));
+        assert!(windows_uname("MSYS_NT-10.0-22631"));
+        for output in [
+            "Linux",
+            "Darwin",
+            "Windows_NT\nother",
+            "SomethingWindows_NT",
+        ] {
+            assert!(!windows_uname(output));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -680,37 +794,53 @@ Host fixture-proxy
             assert_eq!(endpoint.port, expected);
             assert_eq!(endpoint.user, "observer");
 
-            let actual = remote_command(alias, &endpoint);
-            let mut offline = Command::new(actual.as_std().get_program());
-            offline
-                .args(["-G", "-F"])
-                .arg(&path)
-                .args(actual.as_std().get_args());
-            let effective = command_output(&mut offline, None, CONFIG_TIMEOUT)
-                .await
-                .unwrap();
-            for line in [
-                "forwardagent no",
-                "forwardx11 no",
-                "gssapidelegatecredentials no",
-                "nohostauthenticationforlocalhost no",
-                "verifyhostkeydns false",
-                "clearallforwardings yes",
-                "controlmaster false",
-                "permitlocalcommand no",
-                "stricthostkeychecking true",
-                "requesttty false",
-                "tunnel false",
-                "updatehostkeys false",
+            for (probe, invocation) in [
+                (RemoteProbe::Unix, "sh -s"),
+                (RemoteProbe::Platform, "uname -s"),
+                (
+                    RemoteProbe::Windows,
+                    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ",
+                ),
             ] {
-                assert!(effective.lines().any(|item| item == line), "{line}");
+                let actual = remote_command(alias, &endpoint, probe);
+                let mut offline = Command::new(actual.as_std().get_program());
+                offline
+                    .args(["-G", "-F"])
+                    .arg(&path)
+                    .args(actual.as_std().get_args());
+                let effective = command_output(&mut offline, None, CONFIG_TIMEOUT)
+                    .await
+                    .unwrap();
+                for line in [
+                    "forwardagent no",
+                    "forwardx11 no",
+                    "gssapidelegatecredentials no",
+                    "nohostauthenticationforlocalhost no",
+                    "verifyhostkeydns false",
+                    "clearallforwardings yes",
+                    "controlmaster false",
+                    "permitlocalcommand no",
+                    "stricthostkeychecking true",
+                    "requesttty false",
+                    "tunnel false",
+                    "updatehostkeys false",
+                ] {
+                    assert!(effective.lines().any(|item| item == line), "{line}");
+                }
+                assert!(!effective
+                    .lines()
+                    .any(|item| item.starts_with("localforward ")
+                        || item.starts_with("remoteforward ")
+                        || item.starts_with("dynamicforward ")));
+                assert!(actual
+                    .as_std()
+                    .get_args()
+                    .last()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(invocation));
             }
-            assert!(!effective
-                .lines()
-                .any(|item| item.starts_with("localforward ")
-                    || item.starts_with("remoteforward ")
-                    || item.starts_with("dynamicforward ")));
-            assert_eq!(actual.as_std().get_args().last().unwrap(), "sh -s");
             let output = serde_json::to_string(&endpoint).unwrap();
             assert!(!output.contains("not-a-real-key"));
         }
@@ -945,9 +1075,7 @@ short-row
     async fn macos_same_sample_route_completeness() {
         use std::collections::BTreeSet;
 
-        let output = collect_output(&mut Target::Local, &collection_script())
-            .await
-            .unwrap();
+        let output = collect_local_output(&collection_script()).await.unwrap();
         let native = frames(&output).unwrap();
         let mut snapshot = Snapshot::new(Target::Local);
         decode(&mut snapshot, &output);

@@ -8,15 +8,20 @@
 cargo run --locked -- workstation --local
 cargo run --locked -- --json workstation --ssh server --ssh build
 cargo run --locked -- --json workstation --local --ssh server
+cargo run --locked -- --json workstation --windows-ssh T14_ALIAS
 ```
 
 每個 `--ssh ALIAS` 都是一次獨立選取，也可以單獨使用 `--local`。別名依本機 OpenSSH 規則解析。直接填入的名稱也可能依 OpenSSH 規則成為主機名，因此只傳入已逐一核准的入口。CLI 依次觀測選取的目標，JSON 為陣列。同一 HostName 的不同別名和連接埠保有各自的結果。完成全部必要觀測時退出碼為 0。遇到部分失敗仍會先輸出各站結果，退出碼為 1。既有 Web 維運流程見下節。
 
 OpenSSH 使用操作員本機的設定及驗證方式，包括本機 SSH agent、金鑰與互動提示。私鑰留在原位，由 OpenSSH 正常使用。連線前使用 `ssh -G` 解析設定，包括既有設定中的 `Include` 與 `Match`，所以應使用自己信任的設定檔及其本機輔助程式。CLI 要求已受信任的 known_hosts 資料，禁用 DNS 主機金鑰信任、localhost 免驗例外、自動更新主機金鑰、外部 known-hosts 指令、SSH 共用連線、GSSAPI 認證委派及 agent、X11、埠與 tunnel 轉送。若生效設定需要 ProxyJump 或 ProxyCommand，該站回報 `proxy_unsupported` 並跳過。主機名稱 canonicalization 關閉，直接入口應使用有效的 HostName。
 
-本機用 `/bin/sh` 執行，SSH 每站用一個新 session 執行固定的 `sh -s`。輸出記下採集起迄 UTC、SSH alias 及解析的端點／埠／帳號、觀測到的主機名與執行帳號。SSH 的 `execution: ok` 表示 CLI 收到固定採集程式的完整回應。各節獨立記錄狀態，`empty` 是成功取得的空路由表，`missing`、`unsupported`、`invalid_output`、`error` 和 `unavailable` 表示不同的證據缺口。每筆預設路由保留 `is_default`、閘道、介面、scope、table 與 metric 等可觀測欄位。macOS 的 IPv6 閘道 zone 與 on-link 值可分別查看。每次 SSH 採集含驗證的總時間上限為 120 秒，直接連線階段的 OpenSSH timeout 為 5 秒。
+本機用 `/bin/sh` 執行，Unix SSH 採集用新 session 執行固定的 `sh -s`。輸出記下採集起迄 UTC、SSH alias 及解析的端點／埠／帳號、觀測到的主機名與執行帳號。SSH 的 `execution: ok` 表示 CLI 收到固定採集程式的完整回應。各節獨立記錄狀態，`empty` 是成功取得的空路由表，`missing`、`unsupported`、`invalid_output`、`error`、`denied` 和 `unavailable` 表示不同的證據缺口。每筆預設路由保留 `is_default`、閘道、介面、scope、table 與 metric 等可觀測欄位。macOS 的 IPv6 閘道 zone 與 on-link 值可分別查看。每個 SSH session 的採集含驗證時間上限為 120 秒，直接連線階段的 OpenSSH timeout 為 5 秒。
 
-Linux／OpenWrt 目標需提供支援 address 和雙棧路由表的 `ip`，macOS 目標需提供 `ifconfig` 與 `netstat`。共用解析器讀取觀測到的路由表，部分平台或工具版本可能回報不支援或輸出格式錯誤。Windows 作為發起端或原生目標目前未支援。Windows SSH 若無相容的 `sh`，會回報採集失敗，無法產生 Windows 介面或路由證據。
+Linux／OpenWrt 目標需提供支援 address 和雙棧路由表的 `ip`，macOS 目標需提供 `ifconfig` 與 `netstat`。共用解析器讀取觀測到的路由表，部分平台或工具版本可能回報不支援或輸出格式錯誤。Windows 支援範圍為從 Unix 發起的 SSH 目標，需有 Windows PowerShell、NetTCPIP 與 NetAdapter 模組。
+
+`--windows-ssh T14_ALIAS` 使用操作員已授權的實際 SSH 別名，直接進入 Windows 採集。一般 `--ssh` 要先取得明確的 Windows `uname -s` 識別，無法辨識時可選明確的平台入口。Windows 端採用固定的 `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand`，腳本先確認是 Windows 再執行唯讀查詢。Windows 入口沿用同一套 SSH known_hosts、禁止 proxy 及轉送規則。
+
+Windows 介面與位址由 `Get-NetIPInterface`、`Get-NetIPAddress` 採集。雙棧路由使用 `Get-NetRoute -PolicyStore ActiveStore`，採集目前帳號與預設網路區隔可見的資料。每筆路由使用 index 與位址族對照介面，保留 `NextHop`、index、已有的 zone、`metric`（路由 metric）及可查到的 `interface_metric`。各筆預設路由各自保留。索引數與 `Get-NetAdapter` 的可見及含隱藏網卡數獨立呈現。隱藏網卡數取兩次查詢的差額，僅在兩筆成功且數字相容時提供。各節查詢分別回報空、權限拒絕、失敗或不支援。沒有 Windows 本機發起端或 Web 入口。
 
 Linux／OpenWrt 以多行 `ip address` 保留全部介面，並用 `ip -o address show` 的相同介面、位址族及本機位址補齊可唯一確認的位址資料。點對點連線的本機位址和 peer prefix 各自保留。IPv6 `anycast` 以原有型別及路由表保留，預設路由統計排除 anycast。
 
@@ -30,6 +35,7 @@ macOS 以 `netstat -rn -f inet` 及 `netstat -rn -f inet6` 採集，保留旗標
 
 - 本機 macOS 透過 CLI 實測 JSON 和文字輸出，介面、IPv4 與 IPv6 路由三節均成功，兩種位址族皆保有多筆預設路由。
 - 離線 OpenSSH fixture 經 `ssh -G` 驗證同 HostName 不同埠的解析、拒絕 proxy 設定和 SSH 安全選項。Linux／OpenWrt 與 macOS 的解析 fixture 涵蓋單節失敗、空表、缺失、格式錯誤、multipath、scoped default 和 on-link gateway。
+- Windows fixture 驗證 Unicode、index 與位址族關聯、不同 metric、同名介面、多預設、網卡數和部分失敗。PowerShell 合成命令驗證框架與狀態輸出。T14 的 14 個 IP 介面索引、85／43 路由和 2／1 筆預設是先前原生命令的參考值，操作員應以當下同窗口數字對照。這次 CLI 尚未在 T14 實機驗收。
 - 真機 SSH 驗收由已獲授權的操作員執行 `--ssh server --ssh build`，逐站核對 `execution`、`endpoint.port`、執行帳號及三個網路分節。協調者已完成 `c19233b65` 的兩站對照，本次複查使用本機與合成資料。
 
 ### 路由完整性複查

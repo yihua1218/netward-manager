@@ -16,6 +16,12 @@ pub(crate) const LINUX_ADDRESS_FALLBACK: &str = "ip -o address show";
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ParsedInterface {
     pub(crate) interface_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interface_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interface_metric: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) adapter_status: Option<String>,
     pub(crate) ip_cidr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) peer_cidr: Option<String>,
@@ -34,6 +40,10 @@ pub(crate) struct ParsedRoute {
     pub(crate) table_name: Option<String>,
     pub(crate) metric: Option<u32>,
     pub(crate) interface_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interface_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interface_metric: Option<u32>,
     pub(crate) ip_family: String,
     pub(crate) destination: String,
     pub(crate) is_default: bool,
@@ -164,6 +174,9 @@ pub(crate) fn parse_interface_observation(
             };
             current = Some(ParsedInterface {
                 interface_name: name.into(),
+                interface_index: None,
+                interface_metric: None,
+                adapter_status: None,
                 interface_kind: Some(interface_kind(name)),
                 ip_cidr: None,
                 peer_cidr: None,
@@ -412,6 +425,8 @@ pub(crate) fn parse_route_observation(
         let flags = if macos { fields.get(2).copied() } else { None };
         routes.push(ParsedRoute {
             interface_name: interface.map(str::to_string),
+            interface_index: None,
+            interface_metric: None,
             ip_family: family.into(),
             destination: destination.into(),
             is_default: kind != Some("anycast")
@@ -509,7 +524,7 @@ fn interface_kind(interface_name: &str) -> String {
     .into()
 }
 
-fn network_cidr(ip_cidr: &str) -> Option<String> {
+pub(crate) fn network_cidr(ip_cidr: &str) -> Option<String> {
     let (ip, prefix) = ip_cidr.split_once('/')?;
     let prefix = prefix.parse::<u8>().ok()?;
     let ip = ip.parse::<IpAddr>().ok()?;
