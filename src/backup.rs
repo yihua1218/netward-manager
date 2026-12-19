@@ -54,6 +54,13 @@ pub fn spawn_periodic_backup(sqlite: SqlitePool, config: Config) {
 
 async fn migrate_postgres(pg: &PgPool) -> Result<()> {
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS netward_ssh_revisions (
+        owner TEXT NOT NULL, revision BIGINT NOT NULL, published BIGINT NOT NULL,
+        entries TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(owner,revision))",
+    )
+    .execute(pg)
+    .await?;
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS netward_users (
             id TEXT PRIMARY KEY,
             email TEXT UNIQUE NOT NULL,
@@ -329,13 +336,28 @@ async fn migrate_postgres(pg: &PgPool) -> Result<()> {
 
 async fn copy_tables(sqlite: &mut SqliteConnection, pg: &mut PgConnection) -> Result<usize> {
     // Dedicated mirror tables represent one consistent SQLite read transaction.
-    sqlx::query("TRUNCATE netward_users,netward_app_settings,netward_inventory_documents,
+    sqlx::query("TRUNCATE netward_ssh_revisions,netward_users,netward_app_settings,netward_inventory_documents,
         netward_ssh_import_sources,netward_ssh_config_documents,netward_ssh_host_entries,
         netward_ssh_key_inventory,netward_host_network_interfaces,netward_host_network_routes,
         netward_host_openvpn_configs,netward_router_clients,netward_host_probe_sections,
         netward_ssh_merge_members,netward_router_topology_observations,netward_host_authorized_keys,netward_host_key_revocations,netward_user_ssh_keys")
         .execute(&mut *pg).await?;
     let mut copied = 0;
+    for row in sqlx::query("SELECT owner,revision,published,entries,created FROM ssh_revisions")
+        .fetch_all(&mut *sqlite)
+        .await?
+    {
+        let entries: Vec<crate::managed::Entry> = serde_json::from_str(row.get("entries"))?;
+        anyhow::ensure!(
+            entries.iter().all(crate::managed::Entry::valid),
+            "invalid catalog data"
+        );
+        sqlx::query("INSERT INTO netward_ssh_revisions (owner,revision,published,entries,created) VALUES ($1,$2,$3,$4,$5)")
+            .bind(row.get::<String,_>("owner")).bind(row.get::<i64,_>("revision"))
+            .bind(row.get::<i64,_>("published")).bind(serde_json::to_string(&entries)?)
+            .bind(row.get::<String,_>("created")).execute(&mut *pg).await?;
+        copied += 1;
+    }
 
     for row in sqlx::query(
         "SELECT id, email, role, display_name, preferred_language, created_at, updated_at FROM users",
@@ -736,6 +758,7 @@ mod tests {
             ('old','fixture@example.invalid','old','old','old','SYNTHETIC_LEGACY_VPN_MARKER','2026-11-01 00:00:00');
             DELETE FROM netward_security_migrations;").execute(&pg).await?;
         sqlx::raw_sql("INSERT INTO users (id,email) VALUES ('fixture','fixture@example.invalid');
+            INSERT INTO ssh_revisions(owner,revision,published,entries) VALUES ('fixture@example.invalid',1,1,'[]');
             INSERT INTO pending_login VALUES ('pending@example.invalid','SYNTHETIC_DIGEST',1,2);
             INSERT INTO sessions VALUES ('SYNTHETIC_SESSION','fixture',9999999999);
             INSERT INTO ssh_import_sources (id,owner_email,source_label,source_host,source_user,source_port,config_paths,key_dir)
@@ -752,6 +775,7 @@ mod tests {
               VALUES ('fixture@example.invalid','host','network','ok','macos','2026-11-01 00:00:00','macos');")
             .execute(&fresh).await?;
         run_once(&fresh, &url).await?;
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT entries FROM netward_ssh_revisions WHERE owner='fixture@example.invalid' AND revision=1 AND published=1").fetch_one(&pg).await?,"[]");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM netward_host_openvpn_configs")
             .fetch_one(&pg)
             .await?;

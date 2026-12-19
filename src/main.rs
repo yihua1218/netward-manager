@@ -2,6 +2,7 @@ mod backup;
 mod config;
 mod db;
 mod inventory;
+mod managed;
 mod models;
 mod network_observation;
 mod probe;
@@ -34,6 +35,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage the same SSH catalog as the Web interface.
+    Center(managed::Options),
+    /// Local OpenSSH Match helper for explicitly configured alternate paths.
+    Reachable {
+        address: std::net::IpAddr,
+        port: u16,
+    },
     Init,
     Inventory,
     /// Collect a read-only workstation snapshot from explicitly selected targets.
@@ -93,7 +101,18 @@ enum ConfigCommand {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if !matches!(cli.command, Command::Workstation { .. }) {
+    if let Command::Reachable { address, port } = cli.command {
+        let ok = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::new(address, port),
+            std::time::Duration::from_millis(700),
+        )
+        .is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if !matches!(
+        cli.command,
+        Command::Workstation { .. } | Command::Center(_)
+    ) {
         dotenvy::dotenv().ok();
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -101,6 +120,8 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Reachable { .. } => unreachable!(),
+        Command::Center(opts) => managed::run(opts).await,
         Command::Init => init_repo(&cli.repo).await,
         Command::Inventory => print_summary(&cli.repo, cli.json).await,
         Command::Workstation {

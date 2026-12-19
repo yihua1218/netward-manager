@@ -1,3 +1,4 @@
+mod center;
 use crate::backup;
 use crate::config::{normalize_email, Config};
 use crate::db;
@@ -417,6 +418,9 @@ fn app_router(state: AppState) -> Router {
         )
         .route("/api/summary", get(summary))
         .route("/api/validate", get(validate))
+        .route("/api/center", get(center::read).post(center::save))
+        .route("/api/center/receipt", post(center::receipt))
+        .route("/center", get(spa_index))
         .route("/api/config/preview", get(config_preview))
         .route("/api/config/diff", post(config_diff))
         .route("/api/config/backups", get(retired_config_operation))
@@ -1534,7 +1538,7 @@ async fn ssh_host_groups(
     Json(serde_json::json!({"groups": groups})).into_response()
 }
 
-fn valid_connection(
+pub(crate) fn valid_connection(
     alias: &str,
     host: &str,
     user: Option<&str>,

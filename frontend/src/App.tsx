@@ -1,3 +1,4 @@
+import Center from './Center';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -63,6 +64,7 @@ const { Title, Paragraph, Text } = Typography;
 const PATH_TO_KEY: Record<string, string> = {
   '/': 'dashboard',
   '/dashboard': 'dashboard',
+  '/center': 'center',
   '/inventory': 'inventory',
   '/topology': 'networks',
   '/config': 'settings',
@@ -75,6 +77,7 @@ const PATH_TO_KEY: Record<string, string> = {
 };
 const KEY_TO_PATH: Record<string, string> = {
   dashboard: '/dashboard',
+  center: '/center',
   inventory: '/inventory',
   networks: '/networks',
   validation: '/validation',
@@ -246,6 +249,7 @@ const App: React.FC = () => {
   };
 
   const navigateTo = (key: string) => {
+    if (active === 'center' && key !== active && !window.dispatchEvent(new Event('netward-leave', { cancelable: true }))) return;
     setActive(key);
     window.history.pushState({}, '', KEY_TO_PATH[key] || '/dashboard');
   };
@@ -313,6 +317,7 @@ const App: React.FC = () => {
   const menuItems = [
     { key: 'dashboard', icon: <DashboardOutlined />, label: t('dashboard') },
     ...(user ? [
+      { key: 'center', icon: <CodeOutlined />, label: 'SSH 中心' },
       { key: 'inventory', icon: <PartitionOutlined />, label: t('inventory') },
       { key: 'networks', icon: <BranchesOutlined />, label: t('networks') },
       { key: 'validation', icon: <CheckCircleOutlined />, label: t('validation') },
@@ -402,6 +407,7 @@ const App: React.FC = () => {
             />
           )}
           {active === 'assistant' && <AssistantPage />}
+          {active === 'center' && user && <Center key={user.email} />}
           {active === 'inventory' && user && <InventoryView inventory={inventory} />}
           {active === 'networks' && user && <NetworksPage report={networkReport} />}
           {active === 'validation' && user && <ValidationView issues={issues} />}

@@ -1,5 +1,7 @@
 # Netward Manager / 網境管家
 
+[SSH 中心操作指南](docs/SSH-CENTER.zh-TW.md) 提供 /center 集中管理、重複檢查、發布與 netward center 手動同步，以及原生 SSH 選路原型。
+
 Netward Manager is a local-first network operations inventory for SSH Hosts, OpenWrt routers, VPN links, SSH keys, `authorized_keys` trust, and managed SSH config generation.
 
 It is designed for teams that have SSH hosts spread across many routers, accounts, ports, and private networks, and need one place to import, inspect, merge, audit, and review and download tenant SSH configuration previews.

@@ -33,6 +33,21 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ssh_revisions (
+        owner TEXT NOT NULL, revision INTEGER NOT NULL, published INTEGER NOT NULL,
+        entries TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(owner,revision))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ssh_receipts (
+        owner TEXT NOT NULL, client TEXT NOT NULL, revision INTEGER NOT NULL,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner,client))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY NOT NULL,
             email TEXT UNIQUE NOT NULL,

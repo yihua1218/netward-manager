@@ -811,3 +811,189 @@ async fn same_hostname_distinct_ports_and_linux_text_route_tables() {
         .iter()
         .any(|row| row.ip_family == "ipv6" && row.destination == "default"));
 }
+
+#[tokio::test]
+async fn center_revisions_conflicts_isolation_rollback_and_receipts() {
+    use serde_json::{json, Value};
+    let state = test_state().await;
+    let app = app_router(state.clone());
+    let first = sign_in(&state, &app, OWNER).await;
+    let second = sign_in(&state, &app, SECOND).await;
+    let api = "/api/center";
+    let entry = json!({"alias":"station","host":"192.0.2.2","source":"fixture","port":8022,"line":3,"archived":false});
+    let mut other = entry.clone();
+    other["alias"] = json!("STATION");
+    other["port"] = json!(22);
+    let mut draft = json!({"entries":[entry,other],"base":0,"action":"draft"});
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    draft["base"] = json!(1);
+    draft["action"] = json!("publish");
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft.clone()))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    draft["entries"][1]["alias"] = json!("build");
+    draft["action"] = json!("preview");
+    let diff = call(&app, Method::POST, api, Some(&first), Some(draft.clone())).await;
+    assert!(
+        diff.2.contains("+Host station")
+            && diff.2.contains("Port 8022")
+            && diff.2.contains("Port 22"),
+        "{}",
+        diff.2
+    );
+    draft["action"] = json!("publish");
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft.clone()))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    draft["base"] = json!(2);
+    draft["entries"][0]["archived"] = json!(true);
+    draft["action"] = json!("draft");
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let latest = call(
+        &app,
+        Method::GET,
+        "/api/center?published=true",
+        Some(&first),
+        None,
+    )
+    .await;
+    let latest: Value = serde_json::from_str(&latest.2).unwrap();
+    assert_eq!(latest["revision"], 2);
+    assert_eq!(latest["head"], 3);
+    assert_eq!(latest["entries"][0]["archived"], false);
+    let past = call(
+        &app,
+        Method::GET,
+        "/api/center?revision=2",
+        Some(&first),
+        None,
+    )
+    .await;
+    let past: Value = serde_json::from_str(&past.2).unwrap();
+    draft["base"] = json!(3);
+    draft["entries"] = past["entries"].clone();
+    draft["action"] = json!("publish");
+    assert_eq!(
+        call(&app, Method::POST, api, Some(&first), Some(draft))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for client in ["alpha", "beta"] {
+        assert_eq!(
+            call(
+                &app,
+                Method::POST,
+                "/api/center/receipt",
+                Some(&first),
+                Some(json!({"client":client,"revision":4}))
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let a = call(&app, Method::GET, api, Some(&first), None).await;
+    let b = call(&app, Method::GET, api, Some(&second), None).await;
+    assert!(a.2.contains("alpha") && a.2.contains("beta"));
+    assert!(!b.2.contains("alpha") && !b.2.contains("station"));
+}
+
+#[tokio::test]
+#[ignore = "requires built frontend, CLI and local Playwright installation"]
+async fn center_browser_and_cli() {
+    let mut state = test_state().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    state.config.public_url = origin.clone();
+    let app = app_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    for step in ["browser", "alpha", "beta", "edit", "search", "verify"] {
+        let token = uuid::Uuid::new_v4().to_string();
+        assert!(db::issue_magic_token(&state.pool, OWNER, &token)
+            .await
+            .unwrap());
+        let mut cmd = if matches!(step, "browser" | "verify") {
+            let mut c = Command::new("node");
+            c.args(["scripts/center-browser.cjs", &origin, step]);
+            c
+        } else {
+            let mut c = Command::new("target/debug/netward");
+            c.args(["center", "--server", &origin]);
+            match step {
+                "edit" => {
+                    c.args(["edit", "station", "--port", "2222"]);
+                }
+                "search" => {
+                    c.args(["search", "station"]);
+                }
+                _ => {
+                    c.args([
+                        "sync",
+                        "--client",
+                        step,
+                        "--revision",
+                        "2",
+                        "--apply",
+                        "--directory",
+                    ])
+                    .arg(temp.path().join(step));
+                }
+            }
+            c
+        };
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use tokio::io::AsyncWriteExt;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{origin}/login#token={token}\n").as_bytes())
+            .await
+            .unwrap();
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success(), "{step}");
+        if step == "search" {
+            assert!(String::from_utf8(result.stdout).unwrap().contains("2222"))
+        }
+    }
+    let read =
+        |name: &str| std::fs::read_to_string(temp.path().join(name).join("netward.conf")).unwrap();
+    assert_eq!(read("alpha"), read("beta"));
+    assert!(read("alpha").contains("HostName 192.0.2.9"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ssh_receipts")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap(),
+        2
+    );
+    server.abort();
+}
