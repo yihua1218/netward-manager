@@ -7,3 +7,6 @@
 .env
 .env.*
 !.env.example
+
+/desktop/node_modules/
+/desktop/ui/

@@ -21,7 +21,11 @@ pub struct Entry {
 impl Entry {
     pub fn valid(&self) -> bool {
         crate::web::valid_connection(
-            &self.alias,
+            if self.alias.parse::<std::net::Ipv6Addr>().is_ok() {
+                "ipv6"
+            } else {
+                &self.alias
+            },
             &self.host,
             self.user.as_deref(),
             self.port,

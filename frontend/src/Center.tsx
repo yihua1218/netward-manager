@@ -1,3 +1,4 @@
+import Merge from "./Merge";
 import Devices from "./Devices";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -16,6 +17,8 @@ import {
 import axios from "axios";
 import { blank, audit, indexConfig, signature, type Entry } from "./catalog";
 type State = {
+  review_only: boolean;
+  seeded?: boolean;
   config: string;
   head: number;
   live: number;
@@ -44,6 +47,7 @@ export default function Center({ demo }: { demo: boolean }) {
   const [dirty, setDirty] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("active");
+  const [beforeMerge, undo] = useState<Entry[]>();
   const [editor, edit] = useState<{ i: number; e: Entry }>();
   const [source, label] = useState("laptop");
   const [raw, paste] = useState("");
@@ -56,10 +60,12 @@ export default function Center({ demo }: { demo: boolean }) {
   const issues = useMemo(() => audit(rows), [rows]);
   const count = issues.filter(Boolean).length;
   const load = async () => {
-    const { data } = await axios.get<State>(api);
+    const data: State = window.netward
+      ? await window.netward.read()
+      : (await axios.get<State>(api)).data;
     setState(data);
     setRows(data.entries);
-    setDirty(false);
+    setDirty(!!data.seeded);
   };
   useEffect(() => {
     load().catch(failure);
@@ -105,6 +111,12 @@ export default function Center({ demo }: { demo: boolean }) {
   async function submit(action: string) {
     setBusy(true);
     try {
+      if (window.netward) {
+        await window.netward.save(state!.head, rows);
+        await load();
+        message.success("已加密儲存至本機");
+        return;
+      }
       const { data } = await axios.post(api, {
         entries: rows,
         base: state?.head,
@@ -169,6 +181,23 @@ export default function Center({ demo }: { demo: boolean }) {
     <Space orientation="vertical" size={18} style={{ width: "100%" }}>
       <div>
         <Typography.Title level={2}>SSH 中心</Typography.Title>
+        {state.review_only && (
+          <Alert
+            showIcon
+            type="info"
+            style={{ marginBottom: 12 }}
+            title={
+              window.netward
+                ? "本機草稿 · 不會自動上傳"
+                : "Mac SSH 設定 · 隔離草稿"
+            }
+            description={
+              window.netward
+                ? "可匯入、搜尋、編輯與自動整理。按儲存草稿將版本加密存於本機，裝置同步的檔案與草稿分開。"
+                : "可搜尋、編輯、封存和儲存草稿。保留明確的 Host 區塊及來源行號，未載入轉送、金鑰驗證及其他進階規則。已停用發布與同步，不會變更原始檔案。"
+            }
+          />
+        )}
         {demo && (
           <Alert
             showIcon
@@ -206,7 +235,9 @@ export default function Center({ demo }: { demo: boolean }) {
               下載發布版
             </Button>
           )}
-          <Button onClick={() => guide(true)}>手動同步說明</Button>
+          {!state.review_only && (
+            <Button onClick={() => guide(true)}>手動同步說明</Button>
+          )}
           <Button
             disabled={dirty || busy}
             onClick={() => load().catch(failure)}
@@ -260,6 +291,26 @@ export default function Center({ demo }: { demo: boolean }) {
               ["archive", "已封存"],
             ].map(([value, label]) => ({ value, label }))}
           />
+          <Merge
+            rows={rows}
+            disabled={busy}
+            apply={(next) => {
+              undo(rows);
+              change(next);
+              setFilter("active");
+              setQuery("");
+            }}
+          />
+          {beforeMerge && (
+            <Button
+              onClick={() => {
+                change(beforeMerge);
+                undo(undefined);
+              }}
+            >
+              還原合併前工作區
+            </Button>
+          )}
           <Button
             loading={busy}
             aria-label="儲存草稿"
@@ -272,7 +323,12 @@ export default function Center({ demo }: { demo: boolean }) {
             loading={busy}
             type="primary"
             aria-label="比較並發布"
-            disabled={busy || !!count || (!rows.length && !state.live)}
+            disabled={
+              state.review_only ||
+              busy ||
+              !!count ||
+              (!rows.length && !state.live)
+            }
             onClick={() => submit("preview")}
           >
             比較並發布
@@ -353,7 +409,7 @@ export default function Center({ demo }: { demo: boolean }) {
           天未成功只提醒檢查，不會自動刪除。
         </Typography.Text>
       </Card>
-      <Devices live={state.live} />
+      {!state.review_only && <Devices live={state.live} />}
       {state.clients.length > 0 && (
         <Card title="手動同步紀錄" extra="僅表示曾寫入設定片段">
           {state.clients.map((c) => (
@@ -366,13 +422,20 @@ export default function Center({ demo }: { demo: boolean }) {
           ))}
         </Card>
       )}
-      <Card title="版本歷史" extra="載入舊版後可重新發布">
+      <Card
+        title="版本歷史"
+        extra={state.review_only ? "可載入舊版" : "載入舊版後可重新發布"}
+      >
         {state.history.slice(0, limit).map((h) => (
           <p key={h.revision}>
             <Button
               disabled={dirty || busy}
               onClick={async () => {
                 try {
+                  if (window.netward) {
+                    change((await window.netward.read(h.revision)).entries);
+                    return;
+                  }
                   const { data } = await axios.get(api, {
                     params: { revision: h.revision },
                   });

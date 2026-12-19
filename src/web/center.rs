@@ -17,7 +17,10 @@ pub(super) async fn read(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     match snapshot(&state.pool, &user.email, q).await {
-        Ok(data) => Json(data).into_response(),
+        Ok(mut data) => {
+            data["review_only"] = json!(state.config.review_only);
+            Json(data).into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -105,6 +108,9 @@ pub(super) async fn save(
     let Some(user) = user else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if state.config.review_only && change.action == "publish" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if !matches!(change.action.as_str(), "preview" | "draft" | "publish")
         || change.entries.len() > 2000
         || change.entries.iter().any(|e| !e.valid())

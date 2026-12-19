@@ -29,3 +29,22 @@ test("repeat definitions are explicit and options outside the schema stay local"
   assert.deepEqual(audit(rows), ["完全重複", "完全重複"]);
   assert.equal(JSON.stringify(rows).includes("example"), false);
 });
+import { plan, mergeRows } from "./src/mergePlan.ts";
+test("opaque candidates, explicit primary, preserved distinct aliases and reversible originals", () => {
+  const { rows } = indexConfig(
+    "Host workstation\n HostName 192.0.2.3\n Port 22\nHost workstation\n HostName 192.0.2.3\n Port 22\nHost workstation\n HostName 192.0.2.3\n Port 8022\nHost workstation-alt2",
+    "laptop",
+  );
+  const safe = JSON.stringify(plan(rows).candidates);
+  for (const text of ["192.0.2.3", "workstation", "laptop", "8022"])
+    assert.ok(!safe.includes(text));
+  const { next, renamed, archived } = mergeRows(rows, [2]);
+  assert.equal(renamed, 1);
+  assert.equal(archived, 1);
+  assert.equal(next[2].alias, "workstation");
+  assert.equal(next[0].alias, "workstation-alt3");
+  assert.equal(next[1].archived, true);
+  assert.equal(rows[1].archived, false);
+  assert.throws(() => mergeRows(rows, [9]));
+  assert.equal(audit(next).some(Boolean), false);
+});

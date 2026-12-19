@@ -1094,3 +1094,44 @@ async fn device_pairing_scope_expiry_and_minimal_release() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn local_review_is_draft_only_and_preserves_ipv6_alias() {
+    let mut state = test_state().await;
+    state.config.review_only = true;
+    let app = app_router(state.clone());
+    let cookie = sign_in(&state, &app, OWNER).await;
+    let mut payload = serde_json::json!({"base":0,"action":"draft","entries":[{"alias":"2001:db8::1","host":"2001:db8::1","source":"local","line":5,"archived":false}]});
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/center",
+            Some(&cookie),
+            Some(payload.clone())
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    payload["base"] = 1.into();
+    payload["action"] = "publish".into();
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/center",
+            Some(&cookie),
+            Some(payload)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, Method::GET, "/api/devices", Some(&cookie), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}

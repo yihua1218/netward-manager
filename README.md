@@ -6,6 +6,8 @@ Netward Manager is a local-first network operations inventory for SSH Hosts, Ope
 
 It is designed for teams that have SSH hosts spread across many routers, accounts, ports, and private networks, and need one place to import, inspect, merge, audit, and review and download tenant SSH configuration previews.
 
+[桌面版、AI 整理與 Yihua 登入](docs/DESKTOP-SSO.zh-TW.md)
+
 ## Current Capabilities
 
 - Passwordless email magic-link login with guest, user, and admin roles.

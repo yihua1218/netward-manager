@@ -154,6 +154,8 @@ const emptyInventory: Inventory = {
 const App: React.FC = () => {
   const { t, i18n } = useTranslation();
   const { user, loading: authLoading, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
+  const [sso, setSso] = useState<boolean|null>(null);
+  useEffect(() => { axios.get('/api/auth/options').then(({data})=>setSso(data.sso)).catch(()=>message.error('無法載入登入選項')); }, []);
   const [active, setActive] = useState(PATH_TO_KEY[window.location.pathname] || 'dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
   const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
@@ -365,6 +367,8 @@ const App: React.FC = () => {
               <Text className="user-email">{user.email}</Text>
               <Button icon={<LogoutOutlined />} onClick={() => logout().then(() => { ++loadEpoch.current; setSummary(null); setInventory(emptyInventory); }).catch(() => message.error('Logout failed. Retry to end the server session.'))} />
             </Space>
+          ) : sso===null ? null : sso ? (
+            <Button type="primary" href="/api/auth/start" icon={<LoginOutlined />}>Yihua 登入 · Passkey</Button>
           ) : (
             <Space.Compact className="login-compact">
               <Input
@@ -394,7 +398,12 @@ const App: React.FC = () => {
               style={{ marginBottom: 18 }}
             />
           )}
-          {active === 'dashboard' && (
+          {sso && !user && !authLoading && <Card style={{maxWidth:620,margin:'60px auto'}}>
+            <Title level={2}>管理你的 SSH 連線</Title>
+            <Paragraph>使用 auth.yihua.app 的共用帳號登入。可在驗證頁選擇 Passkey。登入後即可整理主機、查看差異及配對裝置。</Paragraph>
+            <Button size="large" type="primary" href="/api/auth/start">前往 Yihua 登入</Button>
+          </Card>}
+          {active === 'dashboard' && (!sso||user) && (
             <Dashboard
               metrics={metricCards}
               errorCount={errorCount}

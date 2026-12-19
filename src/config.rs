@@ -1,5 +1,7 @@
 #[derive(Clone)]
 pub struct Config {
+    pub sso: bool,
+    pub review_only: bool,
     pub public_url: String,
     pub database_url: String,
     pub admin_email: Option<String>,
@@ -23,6 +25,8 @@ impl Config {
         let public_url =
             std::env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://{default_bind}"));
         Self {
+            sso: bool_env("NETWARD_YIHUA_SSO", false),
+            review_only: bool_env("NETWARD_REVIEW_ONLY", false),
             public_url,
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| "sqlite:data/netward.sqlite".to_string()),

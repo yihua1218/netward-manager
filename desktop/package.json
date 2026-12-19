@@ -1,0 +1,14 @@
+{
+  "name": "netward-desktop",
+  "productName": "Netward",
+  "private": true,
+  "version": "0.2.0",
+  "main": "main.cjs",
+  "scripts": {
+    "package": "electron-packager . Netward --platform=darwin --arch=arm64 --out=../target/desktop --overwrite --asar && electron-packager . Netward --platform=win32 --arch=x64 --out=../target/desktop --overwrite --asar"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.8.2"
+  }
+}

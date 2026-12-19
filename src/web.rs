@@ -1,5 +1,6 @@
 mod center;
 mod devices;
+mod oidc;
 use crate::backup;
 use crate::config::{normalize_email, Config};
 use crate::db;
@@ -374,6 +375,14 @@ struct SettingsResponse {
 
 pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
     let config = Config::from_env(bind);
+    if config.review_only {
+        anyhow::ensure!(
+            bind.parse::<SocketAddr>()?.ip().is_loopback()
+                && !config.initial_ssh_import_on_startup
+                && config.postgres_backup_url.is_none(),
+            "review requires isolated loopback"
+        );
+    }
     let pool = db::connect(&config.database_url).await?;
     if let Err(_err) = ssh_import::import_from_config(&pool, &config).await {
         tracing::warn!("startup SSH import failed");
@@ -393,9 +402,25 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
     let app = app_router(state);
 
     let addr: SocketAddr = bind.parse()?;
+    if config_tls_enabled() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            std::env::var("NETWARD_TLS_CERT")?,
+            std::env::var("NETWARD_TLS_KEY")?,
+        )
+        .await?;
+        axum_server::bind_rustls(addr, tls)
+            .serve(app.into_make_service())
+            .await?;
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn config_tls_enabled() -> bool {
+    std::env::var_os("NETWARD_TLS_CERT").is_some() || std::env::var_os("NETWARD_TLS_KEY").is_some()
 }
 
 fn app_router(state: AppState) -> Router {
@@ -407,6 +432,9 @@ fn app_router(state: AppState) -> Router {
         .route("/api/assistant/chat", post(post_assistant_chat))
         .route("/api/assistant/feedback", post(post_assistant_feedback))
         .route("/api/me", get(get_me))
+        .route("/api/auth/options", get(oidc::options))
+        .route("/api/auth/start", get(oidc::start))
+        .route("/api/auth/callback", get(oidc::callback))
         .route("/api/auth/magic-link", post(post_magic_link))
         .route("/api/auth/verify", post(post_verify))
         .route("/api/auth/logout", post(logout))
@@ -547,6 +575,18 @@ async fn api_boundary(
     mut request: Request,
     next: Next,
 ) -> axum::response::Response {
+    if let Ok(token) = std::env::var("NETWARD_EDGE_TOKEN") {
+        if token.len() < 32
+            || request
+                .headers()
+                .get("x-netward-edge")
+                .and_then(|v| v.to_str().ok())
+                != Some(token.as_str())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        request.headers_mut().remove("x-netward-edge");
+    }
     let path = request.uri().path();
     if !path.starts_with("/api/") {
         let mut response = next.run(request).await;
@@ -557,6 +597,16 @@ async fn api_boundary(
         return response;
     }
     let method = request.method();
+    if state.config.review_only
+        && (path.starts_with("/api/device")
+            || (*method != Method::GET
+                && !matches!(
+                    path,
+                    "/api/center" | "/api/auth/verify" | "/api/auth/logout"
+                )))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         let origin = request.headers().get(header::ORIGIN);
         let expected = url::Url::parse(&state.config.public_url)
@@ -574,19 +624,29 @@ async fn api_boundary(
             );
         }
     }
+    if state.config.sso && matches!(path, "/api/auth/magic-link" | "/api/auth/verify") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let public = matches!(
         (method, path),
-        (&Method::GET, "/api/about" | "/api/me" | "/api/summary")
-            | (
-                &Method::POST,
-                "/api/device/pair"
-                    | "/api/device/poll"
-                    | "/api/auth/magic-link"
-                    | "/api/auth/verify"
-                    | "/api/auth/logout"
-                    | "/api/assistant/chat"
-                    | "/api/problem-reports"
-            )
+        (
+            &Method::GET,
+            "/api/about"
+                | "/api/me"
+                | "/api/summary"
+                | "/api/auth/options"
+                | "/api/auth/start"
+                | "/api/auth/callback"
+        ) | (
+            &Method::POST,
+            "/api/device/pair"
+                | "/api/device/poll"
+                | "/api/auth/magic-link"
+                | "/api/auth/verify"
+                | "/api/auth/logout"
+                | "/api/assistant/chat"
+                | "/api/problem-reports"
+        )
     );
     let token = read_session(request.headers());
     let mut principal = match token {
@@ -598,7 +658,9 @@ async fn api_boundary(
     };
     if let Some(user) = principal.as_mut() {
         user.role = role_for_email(&state, &user.email);
-    } else if !public {
+    } else if !public
+        || (state.config.sso && matches!(path, "/api/assistant/chat" | "/api/problem-reports"))
+    {
         return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
     }
     request.extensions_mut().insert(Principal(principal));
