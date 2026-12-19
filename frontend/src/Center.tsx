@@ -1,3 +1,4 @@
+import Devices from "./Devices";
 import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -37,7 +38,7 @@ const endpoint = (e: Entry) =>
     .join(" · ");
 const failure = (e: any) =>
   message.error(e.response?.data?.error || "資料無法更新，請確認登入及版本");
-export default function Center() {
+export default function Center({ demo }: { demo: boolean }) {
   const [state, setState] = useState<State>();
   const [rows, setRows] = useState<Entry[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -168,6 +169,15 @@ export default function Center() {
     <Space orientation="vertical" size={18} style={{ width: "100%" }}>
       <div>
         <Typography.Title level={2}>SSH 中心</Typography.Title>
+        {demo && (
+          <Alert
+            showIcon
+            type="info"
+            style={{ marginBottom: 12 }}
+            title="本機體驗 · 兩個隔離的同步目錄"
+            description="試著編輯 studio 的連接埠，按「比較並發布」並確認。約 15 秒後查看下方兩端版本。只使用合成設定，沒有連到實機。"
+          />
+        )}
         <Space wrap>
           <Tag color="blue">
             {state.live ? "已發布 v" + state.live : "尚未發布"}
@@ -196,7 +206,7 @@ export default function Center() {
               下載發布版
             </Button>
           )}
-          <Button onClick={() => guide(true)}>如何同步到我的電腦</Button>
+          <Button onClick={() => guide(true)}>手動同步說明</Button>
           <Button
             disabled={dirty || busy}
             onClick={() => load().catch(failure)}
@@ -343,18 +353,19 @@ export default function Center() {
           天未成功只提醒檢查，不會自動刪除。
         </Typography.Text>
       </Card>
-      <Card title="裝置回報" extra="僅表示曾寫入設定片段">
-        {state.clients.length === 0
-          ? "尚無裝置回報。發布後在各端執行同步。"
-          : state.clients.map((c) => (
-              <p key={c.client}>
-                <Tag color={c.revision === state.live ? "green" : "orange"}>
-                  v{c.revision}
-                </Tag>
-                {c.client} · {c.updated} UTC
-              </p>
-            ))}
-      </Card>
+      <Devices live={state.live} />
+      {state.clients.length > 0 && (
+        <Card title="手動同步紀錄" extra="僅表示曾寫入設定片段">
+          {state.clients.map((c) => (
+            <p key={c.client}>
+              <Tag color={c.revision === state.live ? "green" : "orange"}>
+                v{c.revision}
+              </Tag>
+              {c.client} · {c.updated} UTC
+            </p>
+          ))}
+        </Card>
+      )}
       <Card title="版本歷史" extra="載入舊版後可重新發布">
         {state.history.slice(0, limit).map((h) => (
           <p key={h.revision}>
@@ -527,7 +538,7 @@ export default function Center() {
         cancelText="返回"
       >
         <p>
-          所有拉取此版本的裝置都會取得相同設定。已回報的裝置包括{" "}
+          所有配對裝置都會自動取得此設定。曾手動拉取的裝置包括{" "}
           {state.clients.map((c) => c.client).join("、") || "（無）"}。
         </p>
         <pre style={{ overflow: "auto", maxHeight: "50vh" }}>

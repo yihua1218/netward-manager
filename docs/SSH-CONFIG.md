@@ -1,6 +1,6 @@
 # SSH 設定的來源與操作
 
-[SSH 中心操作指南](SSH-CENTER.zh-TW.md) 提供 /center 集中管理、重複檢查、發布與 netward center 手動同步，以及原生 SSH 選路原型。
+[SSH 中心操作指南](SSH-CENTER.zh-TW.md) 提供 /center 集中管理、重複檢查、發布、netward auto 配對及背景同步、netward center 手動同步，以及原生 SSH 選路原型。
 
 ## Web
 

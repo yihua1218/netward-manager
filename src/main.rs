@@ -1,3 +1,4 @@
+mod autosync;
 mod backup;
 mod config;
 mod db;
@@ -37,6 +38,8 @@ struct Cli {
 enum Command {
     /// Manage the same SSH catalog as the Web interface.
     Center(managed::Options),
+    /// Pair and run a background SSH configuration subscriber.
+    Auto(autosync::Options),
     /// Local OpenSSH Match helper for explicitly configured alternate paths.
     Reachable {
         address: std::net::IpAddr,
@@ -111,7 +114,7 @@ async fn main() -> Result<()> {
     }
     if !matches!(
         cli.command,
-        Command::Workstation { .. } | Command::Center(_)
+        Command::Workstation { .. } | Command::Center(_) | Command::Auto(_)
     ) {
         dotenvy::dotenv().ok();
         tracing_subscriber::fmt()
@@ -121,6 +124,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Reachable { .. } => unreachable!(),
+        Command::Auto(opts) => autosync::run(opts).await,
         Command::Center(opts) => managed::run(opts).await,
         Command::Init => init_repo(&cli.repo).await,
         Command::Inventory => print_summary(&cli.repo, cli.json).await,

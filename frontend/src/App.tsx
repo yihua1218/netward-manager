@@ -226,8 +226,9 @@ const App: React.FC = () => {
       window.history.replaceState({}, '', '/login');
       verifyToken(token)
         .then(() => {
-          window.history.replaceState({}, '', KEY_TO_PATH.dashboard);
-          setActive('dashboard');
+          const destination = params.get('next') === 'center' ? 'center' : 'dashboard';
+          window.history.replaceState({}, '', KEY_TO_PATH[destination]);
+          setActive(destination);
           message.success('Successfully logged in.');
         })
         .catch(() => message.error('Invalid or expired login link.'));
@@ -407,7 +408,7 @@ const App: React.FC = () => {
             />
           )}
           {active === 'assistant' && <AssistantPage />}
-          {active === 'center' && user && <Center key={user.email} />}
+          {active === 'center' && user && <Center key={user.email} demo={location.hostname==='127.0.0.1' && user.email==='demo@netward.invalid'} />}
           {active === 'inventory' && user && <InventoryView inventory={inventory} />}
           {active === 'networks' && user && <NetworksPage report={networkReport} />}
           {active === 'validation' && user && <ValidationView issues={issues} />}

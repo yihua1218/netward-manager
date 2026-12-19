@@ -272,6 +272,18 @@ async fn execute(http: &reqwest::Client, root: &str, cookie: &str, action: Actio
 }
 
 fn install(dir: &std::path::Path, config: &str, apply: bool) -> Result<()> {
+    anyhow::ensure!(
+        !dir.join(".device.json").exists(),
+        "paired directory is managed by auto sync"
+    );
+    write_fragment(dir, config, apply, None)
+}
+pub(crate) fn write_fragment(
+    dir: &std::path::Path,
+    config: &str,
+    apply: bool,
+    automatic: Option<&str>,
+) -> Result<()> {
     let target = dir.join("netward.conf");
     let old = match target.symlink_metadata() {
         Ok(meta) => {
@@ -287,15 +299,27 @@ fn install(dir: &std::path::Path, config: &str, apply: bool) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     if old.as_deref() == Some(config) {
-        println!("設定相同");
+        if automatic.is_none() {
+            println!("設定相同");
+        }
         return Ok(());
     }
-    println!(
-        "{}",
-        similar::TextDiff::from_lines(old.as_deref().unwrap_or(""), config)
-            .unified_diff()
-            .header("installed", "published")
-    );
+    if let Some(expected) = automatic {
+        ensure!(
+            old.as_deref()
+                .map(crate::autosync::checksum)
+                .unwrap_or_default()
+                == expected,
+            "local changes"
+        );
+    } else {
+        println!(
+            "{}",
+            similar::TextDiff::from_lines(old.as_deref().unwrap_or(""), config)
+                .unified_diff()
+                .header("installed", "published")
+        );
+    }
     if !apply {
         return Ok(());
     }

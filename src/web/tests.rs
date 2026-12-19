@@ -997,3 +997,100 @@ async fn center_browser_and_cli() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn device_pairing_scope_expiry_and_minimal_release() {
+    use serde_json::json;
+    let state = test_state().await;
+    let app = app_router(state.clone());
+    let a = sign_in(&state, &app, OWNER).await;
+    let b = sign_in(&state, &app, SECOND).await;
+    let route = "/api/devices";
+    let (_, _, issued) = call(
+        &app,
+        Method::POST,
+        route,
+        Some(&a),
+        Some(json!({"name":"desk"})),
+    )
+    .await;
+    let issued: serde_json::Value = serde_json::from_str(&issued).unwrap();
+    let code = issued["code"].as_str().unwrap();
+    let hash = content_version(code);
+    let digest: String = sqlx::query_scalar("SELECT code_hash FROM sync_devices")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(digest, hash);
+    assert!(!call(&app, Method::GET, route, Some(&a), None)
+        .await
+        .2
+        .contains(code));
+    assert_eq!(call(&app, Method::GET, route, Some(&b), None).await.2, "[]");
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {code}").parse().unwrap(),
+    );
+    let paired = devices::pair(State(state.clone()), h.clone())
+        .await
+        .into_response();
+    assert_eq!(paired.status(), StatusCode::OK);
+    assert_eq!(
+        devices::pair(State(state.clone()), h)
+            .await
+            .into_response()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let token: serde_json::Value =
+        serde_json::from_slice(&to_bytes(paired.into_body(), 2048).await.unwrap()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", token["token"].as_str().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    for (cookie, alias) in [(&a, "visible"), (&b, "other")] {
+        let row = json!({"alias":alias,"host":"192.0.2.1","source":"private-source","line":10,"archived":false});
+        let mut archived = row.clone();
+        archived["alias"] = json!("archived-name");
+        archived["archived"] = json!(true);
+        assert_eq!(
+            call(
+                &app,
+                Method::POST,
+                "/api/center",
+                Some(cookie),
+                Some(json!({"base":0,"action":"publish","entries":[row,archived]}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    let report = || Json(serde_json::from_value(json!({"revision":0,"status":"ok"})).unwrap());
+    let result = devices::poll(State(state.clone()), headers.clone(), report())
+        .await
+        .into_response();
+    let body =
+        String::from_utf8(to_bytes(result.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(
+        body.contains("visible")
+            && !body.contains("private-source")
+            && !body.contains("archived-name")
+            && !body.contains("other")
+    );
+    sqlx::query("UPDATE sync_devices SET expires=0")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        devices::poll(State(state), headers, report())
+            .await
+            .into_response()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

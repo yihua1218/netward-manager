@@ -1,4 +1,5 @@
 mod center;
+mod devices;
 use crate::backup;
 use crate::config::{normalize_email, Config};
 use crate::db;
@@ -418,6 +419,10 @@ fn app_router(state: AppState) -> Router {
         )
         .route("/api/summary", get(summary))
         .route("/api/validate", get(validate))
+        .route("/api/devices", get(devices::list).post(devices::issue))
+        .route("/api/devices/:id", axum::routing::delete(devices::revoke))
+        .route("/api/device/pair", post(devices::pair))
+        .route("/api/device/poll", post(devices::poll))
         .route("/api/center", get(center::read).post(center::save))
         .route("/api/center/receipt", post(center::receipt))
         .route("/center", get(spa_index))
@@ -574,7 +579,9 @@ async fn api_boundary(
         (&Method::GET, "/api/about" | "/api/me" | "/api/summary")
             | (
                 &Method::POST,
-                "/api/auth/magic-link"
+                "/api/device/pair"
+                    | "/api/device/poll"
+                    | "/api/auth/magic-link"
                     | "/api/auth/verify"
                     | "/api/auth/logout"
                     | "/api/assistant/chat"
