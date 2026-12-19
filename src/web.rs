@@ -1,3 +1,4 @@
+mod ai;
 mod center;
 mod devices;
 mod oidc;
@@ -38,6 +39,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
 struct AppState {
+    ai: ai::Service,
     repo: PathBuf,
     pool: SqlitePool,
     config: Config,
@@ -390,6 +392,7 @@ pub async fn serve(repo: PathBuf, bind: &str) -> Result<()> {
     backup::spawn_periodic_backup(pool.clone(), config.clone());
 
     let state = AppState {
+        ai: ai::Service::load(&config),
         repo,
         pool,
         authority: Authority::load().await?,
@@ -447,6 +450,11 @@ fn app_router(state: AppState) -> Router {
         )
         .route("/api/summary", get(summary))
         .route("/api/validate", get(validate))
+        .route("/api/ai", get(ai::status).post(ai::issue))
+        .route("/api/ai/:id", axum::routing::delete(ai::revoke))
+        .route("/api/ai/merge", post(ai::web))
+        .route("/api/device/ai-pair", post(ai::pair))
+        .route("/api/device/ai-merge", post(ai::desktop))
         .route("/api/devices", get(devices::list).post(devices::issue))
         .route("/api/devices/:id", axum::routing::delete(devices::revoke))
         .route("/api/device/pair", post(devices::pair))
@@ -641,6 +649,8 @@ async fn api_boundary(
             &Method::POST,
             "/api/device/pair"
                 | "/api/device/poll"
+                | "/api/device/ai-pair"
+                | "/api/device/ai-merge"
                 | "/api/auth/magic-link"
                 | "/api/auth/verify"
                 | "/api/auth/logout"

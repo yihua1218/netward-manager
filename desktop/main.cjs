@@ -99,12 +99,40 @@ async function request(action, token, body) {
       "Content-Type": "application/json",
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(action === "ai-merge" ? 45000 : 15000),
   });
+  if (action.startsWith("ai-") && !r.ok)
+    throw Object.assign(Error("AI unavailable"), { status: r.status });
   if (r.status === 401) throw Error("revoked");
   if (!r.ok) throw Error("unavailable");
   return r.json();
 }
+// AI pairing never enables file synchronization. Only opaque picks reach the page.
+local("ai", async (action, value) => {
+  try {
+    if (action === "pair") {
+      if (
+        typeof value !== "string" ||
+        !/^[a-f0-9]{64}$/.test(value) ||
+        !(await safeStorage.isAsyncEncryptionAvailable())
+      )
+        return { status: 400 };
+      const r = await request("ai-pair", value);
+      if (!/^[a-f0-9]{64}$/.test(r.token) || typeof r.id !== "string")
+        return { status: 502 };
+      await writePrivate("ai-device", { id: r.id, token: r.token });
+      return { status: 200, id: r.id };
+    }
+    const d = await readPrivate("ai-device", null);
+    if (!d) return { status: 401 };
+    if (action === "status") return { status: 200, id: d.id };
+    if (action !== "merge" || !Array.isArray(value)) return { status: 400 };
+    const r = await request("ai-merge", d.token, value);
+    return { status: 200, picks: r.picks };
+  } catch (e) {
+    return { status: e.status || 503 };
+  }
+});
 const hash = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const dir = () => join(app.getPath("home"), ".netward", "desktop");
 function render(entries) {
@@ -283,7 +311,7 @@ else {
         responseHeaders: {
           ...d.responseHeaders,
           "Content-Security-Policy": [
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https:; object-src 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
           ],
         },
       }),

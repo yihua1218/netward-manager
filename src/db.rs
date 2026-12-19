@@ -32,6 +32,7 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
 }
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS ai_clients(id TEXT PRIMARY KEY,owner TEXT NOT NULL,code_hash TEXT UNIQUE,token_hash TEXT UNIQUE,expires INTEGER NOT NULL)").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS sso_pending(binding TEXT PRIMARY KEY,nonce TEXT NOT NULL,verifier TEXT NOT NULL,expires INTEGER NOT NULL)").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS sso_identities(subject TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE)").execute(pool).await?;
     sqlx::query(

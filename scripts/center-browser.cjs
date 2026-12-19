@@ -56,6 +56,20 @@ const assert = require("node:assert/strict");
       );
     await click("加入 2 筆候選設定");
     await page.getByText("同名衝突", { exact: true }).first().waitFor();
+    await page.route(origin + "/api/ai", (r) =>
+      r.fulfill({ json: { model: "test-model", clients: [] } }),
+    );
+    await page.route(origin + "/api/ai/merge", (r) => {
+      const body = r.request().postData();
+      for (const raw of ["station", "192.0.2", "test-model", "key"])
+        assert(!body.includes(raw));
+      return r.fulfill({ json: { picks: [1] } });
+    });
+    await click("AI 自動整理");
+    await page.getByText(/後端模型 · test-model/).waitFor();
+    await click("AI 選擇並合併");
+    await page.getByText("station-alt2", { exact: true }).waitFor();
+    await click("還原合併前工作區");
     const search = page.getByPlaceholder("找別名、IP、帳號、來源或跳板");
     await search.fill("192.0.2.1");
     assert.equal(await page.locator("tbody tr.ant-table-row").count(), 1);

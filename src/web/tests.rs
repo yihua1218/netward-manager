@@ -17,6 +17,7 @@ async fn test_state() -> AppState {
     config.initial_ssh_owner_email = None;
     config.postgres_backup_url = None;
     AppState {
+        ai: Default::default(),
         repo: PathBuf::from("/nonexistent-netward-test-repo"),
         pool: db::connect("sqlite::memory:").await.unwrap(),
         config,
@@ -1134,4 +1135,115 @@ async fn local_review_is_draft_only_and_preserves_ipv6_alias() {
             .0,
         StatusCode::FORBIDDEN
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_ai_web_desktop_rotation_and_revocation() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let private = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    private(dir.path(), 0o700);
+    let path = dir.path().join("openai.json");
+    let write = |key: &str| {
+        std::fs::write(&path,json!({"owner":OWNER,"key":key,"model":"gpt-4.1-mini","endpoint":"https://api.example.invalid/v1/chat/completions"}).to_string()).unwrap();
+        private(&path, 0o600);
+    };
+    let mut state = test_state().await;
+    state.ai.path = Some(path.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.ai.mock = Some(format!("http://{}/", listener.local_addr().unwrap()));
+    let mock=Router::new().route("/",post(|h:HeaderMap, Json(v):Json<Value>| async move {
+        assert_eq!(v["store"],false);
+        assert_eq!(v["model"],"gpt-4.1-mini");
+        assert!(!v.to_string().contains("synthetic"));
+        let pick=match h[header::AUTHORIZATION].to_str().unwrap(){
+            "Bearer synthetic-a"=>0,"Bearer synthetic-b"=>2,_=>99
+        };
+        Json(json!({"choices":[{"message":{"content":json!({"picks":[pick],"extra":"private"}).to_string()}}]}))
+    }));
+    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = app_router(state.clone());
+    let cookie = sign_in(&state, &app, OWNER).await;
+    let other = sign_in(&state, &app, SECOND).await;
+    let status = |cookie| call(&app, Method::GET, "/api/ai", Some(cookie), None);
+    assert!(status(&cookie).await.2.contains("null"));
+    write("synthetic-a");
+    private(&path, 0o644);
+    assert!(status(&cookie).await.2.contains("null"));
+    private(&path, 0o600);
+    assert!(status(&other).await.2.contains("null"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&status(&cookie).await.2).unwrap(),
+        json!({"model":"gpt-4.1-mini","clients":[]})
+    );
+    let groups = json!([{"group":0,"choices":[{"id":0,"copies":2},{"id":2,"copies":1}]}]);
+    let web = || {
+        call(
+            &app,
+            Method::POST,
+            "/api/ai/merge",
+            Some(&cookie),
+            Some(groups.clone()),
+        )
+    };
+    assert_eq!(web().await.2, r#"{"picks":[0]}"#);
+    assert_eq!(web().await.0, StatusCode::TOO_MANY_REQUESTS);
+    let (_, _, body) = call(
+        &app,
+        Method::POST,
+        "/api/ai",
+        Some(&cookie),
+        Some(json!({})),
+    )
+    .await;
+    let code: Value = serde_json::from_str(&body).unwrap();
+    let device = |action: &str, token: &str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/device/ai-{action}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(groups.to_string()))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let pair = device("pair", code["code"].as_str().unwrap())
+        .await
+        .unwrap();
+    let auth: Value =
+        serde_json::from_slice(&to_bytes(pair.into_body(), 4096).await.unwrap()).unwrap();
+    let token = auth["token"].as_str().unwrap();
+    let reset = || *state.ai.next.lock().unwrap() = None;
+    write("synthetic-b");
+    reset();
+    let result = device("merge", token).await.unwrap();
+    assert_eq!(
+        to_bytes(result.into_body(), 4096).await.unwrap(),
+        r#"{"picks":[2]}"#
+    );
+    write("synthetic-c");
+    reset();
+    assert_eq!(web().await.0, StatusCode::BAD_GATEWAY);
+    let id = auth["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            Method::DELETE,
+            &format!("/api/ai/{id}"),
+            Some(&cookie),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        device("merge", token).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    task.abort();
 }

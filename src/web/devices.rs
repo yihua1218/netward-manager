@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-fn secret() -> String {
+pub(super) fn secret() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -71,7 +71,7 @@ pub(super) async fn revoke(
     }
 }
 
-fn bearer(h: &HeaderMap) -> Option<String> {
+pub(super) fn bearer(h: &HeaderMap) -> Option<String> {
     h.get(header::AUTHORIZATION)?
         .to_str()
         .ok()?

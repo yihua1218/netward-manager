@@ -20,6 +20,10 @@ type Status = {
 declare global {
   interface Window {
     netward?: {
+      ai: (
+        action: "pair" | "status" | "merge",
+        value?: unknown,
+      ) => Promise<{ status: number; id?: string; picks?: unknown }>;
       read: (revision?: number) => Promise<any>;
       save: (base: number, rows: Entry[]) => Promise<boolean>;
       online: () => Promise<void>;
