@@ -920,11 +920,7 @@ async fn post_assistant_chat(Json(payload): Json<AssistantChatRequest>) -> impl 
         return error(StatusCode::BAD_REQUEST, anyhow!("message is required"));
     }
     let response = AssistantResponse {
-        reply: deterministic_assistant_reply(
-            None,
-            message,
-            "No private inventory is accessed by the assistant.",
-        ),
+        reply: deterministic_assistant_reply(message),
         total_tokens: 0,
         duration_ms: 0,
         finish_reason: Some("local".to_string()),
@@ -2312,14 +2308,9 @@ struct AssistantResponse {
     source: &'static str,
 }
 
-fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &str) -> String {
+fn deterministic_assistant_reply(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
-    let summary = if email.is_some() {
-        context.to_string()
-    } else {
-        "You are in guest mode, so I can only discuss aggregate/project-level capabilities."
-            .to_string()
-    };
+    let summary = "I provide local guidance without reading your private inventory.";
 
     let guidance = if lower.contains("missing_identity")
         || (lower.contains("missing") && lower.contains("identity"))
@@ -2332,7 +2323,7 @@ fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &s
     } else if lower.contains("key") || lower.contains("金鑰") || lower.contains("identity") {
         "For key audit, open Inventory > Identities. It shows where each key is stored, how many SSH Hosts use it as IdentityFile, and how many hosts trust it through authorized_keys."
     } else if lower.contains("config") || lower.contains("ssh") || lower.contains("備份") {
-        "For SSH config work, open SSH Config. You can preview generated config, inspect backups, back up now, and replace or restore ~/.ssh/config with confirmation."
+        "Open SSH Config to preview the generated configuration, compare it with a baseline you provide, and download the preview. The web app does not read or write the service account’s SSH configuration."
     } else if lower.contains("vpn") || lower.contains("openvpn") {
         "For VPN visibility, run Probe Login on routers, then open Inventory > Networks > VPN to review OpenVPN server/client settings and status."
     } else if lower.contains("問題")
@@ -2342,7 +2333,7 @@ fn deterministic_assistant_reply(email: Option<&str>, message: &str, context: &s
     {
         "To report a problem, open About and submit the problem report form. The report is stored in local SQLite for the admin to review."
     } else {
-        "I can help you decide next steps for SSH inventory, OpenWrt discovery, VPN visibility, key audit, config backup/restore, and validation issues."
+        "I can help you decide next steps for SSH inventory, OpenWrt discovery, VPN visibility, key audit, SSH configuration previews and comparisons, and validation issues."
     };
 
     format!(

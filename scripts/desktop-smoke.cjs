@@ -86,8 +86,15 @@ const assert = require("node:assert/strict");
     );
     console.log("PASS desktop, draft, merge, undo and mocked API");
   } finally {
+    // Chromium can still flush profile files after the debugger disconnects.
+    const child = app.process();
+    const stopped =
+      child.exitCode === null && child.signalCode === null
+        ? require("node:events").once(child, "exit")
+        : Promise.resolve();
     await app.evaluate(({ app }) => app.exit(0)).catch(() => {});
-    fs.rmSync(user, { recursive: true, force: true });
+    await stopped;
+    fs.rmSync(user, { recursive: true, force: true, maxRetries: 4 });
   }
 })().catch((e) => {
   console.error(e.message.slice(0, 800));

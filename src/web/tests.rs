@@ -181,6 +181,13 @@ async fn session_contract_guest_tenant_role_and_logout() {
     assert!(
         chat.contains("\"source\":\"local\"") && !chat.contains(OWNER) && !chat.contains("alpha")
     );
+    assert!(chat.contains("compare it with a baseline") && chat.contains("download the preview"));
+    assert!(chat.contains("does not read or write") && !chat.contains("guest mode"));
+    for reply in [chat, deterministic_assistant_reply("help")] {
+        for retired in ["back up", "backup", "restore", "replace"] {
+            assert!(!reply.contains(retired), "retired SSH action: {retired}");
+        }
+    }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM assistant_chat_logs")
             .fetch_one(&state.pool)
