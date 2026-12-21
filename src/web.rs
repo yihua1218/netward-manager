@@ -433,6 +433,10 @@ fn config_tls_enabled() -> bool {
 }
 
 fn app_router(state: AppState) -> Router {
+    app_router_with_dist(state, std::path::Path::new("frontend/dist"))
+}
+
+fn app_router_with_dist(state: AppState, dist: &std::path::Path) -> Router {
     Router::new()
         .route("/api/about", get(about))
         .route("/api/problem-reports", get(problem_reports))
@@ -515,8 +519,7 @@ fn app_router(state: AppState) -> Router {
         .route("/about", get(spa_index))
         .route("/login", get(spa_index))
         .fallback_service(
-            ServeDir::new("frontend/dist")
-                .not_found_service(ServeFile::new("frontend/dist/index.html")),
+            ServeDir::new(dist).not_found_service(ServeFile::new(dist.join("index.html"))),
         )
         .layer(middleware::from_fn_with_state(state.clone(), api_boundary))
         .with_state(state)

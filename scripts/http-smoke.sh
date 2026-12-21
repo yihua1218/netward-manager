@@ -7,6 +7,12 @@ for ((tries=0; tries<30; tries++)); do
   sleep 1
 done
 curl --silent --fail "$base/" | grep -q '<div id="root"></div>'
+for asset in favicon.ico:image/x-icon favicon-32x32.png:image/png brand-icon.png:image/png site.webmanifest:application/manifest+json; do
+  path="${asset%%:*}"
+  expected_ct="${asset#*:}"
+  ct="$(curl --silent --fail -o /dev/null -w '%{content_type}' "$base/$path")"
+  [[ "$ct" == "$expected_ct"* ]] || { echo "unexpected content-type for /$path: $ct (expected $expected_ct)" >&2; exit 1; }
+done
 curl --silent --fail "$base/api/about" | grep -q 'Netward Manager'
 curl --silent --fail "$base/api/summary" | grep -q '"hosts":0'
 for endpoint in inventory networks ssh-hosts/probe-status; do

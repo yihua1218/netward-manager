@@ -206,9 +206,18 @@ export default function Desktop() {
               justifyContent: "space-between",
             }}
           >
-            <Typography.Title level={4} style={{ margin: 0 }}>
-              Netward · 本機工作區
-            </Typography.Title>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <img
+                className="brand-mark"
+                src={`${import.meta.env.BASE_URL}brand-icon.png`}
+                alt=""
+                width={28}
+                height={28}
+              />
+              <Typography.Title level={4} style={{ margin: 0 }}>
+                Netward · 本機工作區
+              </Typography.Title>
+            </div>
             <Space>
               {status?.status}
               <Button onClick={() => show(true)}>裝置同步</Button>

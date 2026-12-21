@@ -13,6 +13,7 @@ const crypto = require("node:crypto");
 const { isIP } = require("node:net");
 const { pathToFileURL } = require("node:url");
 const index = join(__dirname, "ui", "index.html");
+const appIcon = join(__dirname, "assets", "icon.png");
 const remote = "https://netward.yihua.app";
 let main,
   vault,
@@ -284,6 +285,7 @@ function create() {
     minWidth: 850,
     minHeight: 580,
     title: "Netward",
+    ...(fs.existsSync(appIcon) ? { icon: appIcon } : {}),
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       sandbox: true,
@@ -334,6 +336,16 @@ else {
       status = "無法開啟裝置憑證";
     }
     if (device?.paused) status = "已暫停";
+    try {
+      if (
+        !app.isPackaged &&
+        process.platform === "darwin" &&
+        app.dock?.setIcon &&
+        fs.existsSync(appIcon)
+      ) {
+        app.dock.setIcon(appIcon);
+      }
+    } catch {}
     create();
     void sync();
     setInterval(sync, 60000);
