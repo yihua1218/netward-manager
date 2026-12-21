@@ -384,7 +384,13 @@ const App: React.FC = () => {
       <Layout className="app-shell">
         <Header className="topbar">
           <div className="brand">
-            <span className="brand-mark"><LockOutlined /></span>
+            <img
+              className="brand-mark"
+              src={`${import.meta.env.BASE_URL}brand-icon.png`}
+              alt=""
+              width={28}
+              height={28}
+            />
             <span>Netward Manager</span>
           </div>
           <Menu

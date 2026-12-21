@@ -1446,3 +1446,86 @@ async fn host_search_browser() {
     server.abort();
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn static_brand_and_favicon_assets_serve_without_spa_fallback() {
+    let public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frontend/public");
+    let dist_dir =
+        std::env::temp_dir().join(format!("netward-static-assets-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dist_dir).unwrap();
+    let sentinel_html = "<!doctype html><html><body>SPA_FALLBACK_SENTINEL</body></html>";
+    std::fs::write(dist_dir.join("index.html"), sentinel_html).unwrap();
+
+    let expected_assets = [
+        (
+            "favicon.ico",
+            &["image/x-icon", "image/vnd.microsoft.icon"][..],
+        ),
+        ("favicon-16x16.png", &["image/png"][..]),
+        ("favicon-32x32.png", &["image/png"][..]),
+        ("apple-touch-icon.png", &["image/png"][..]),
+        ("icon-192.png", &["image/png"][..]),
+        ("icon-512.png", &["image/png"][..]),
+        ("brand-icon.png", &["image/png"][..]),
+        (
+            "site.webmanifest",
+            &["application/manifest+json", "application/json"][..],
+        ),
+    ];
+
+    for (name, _) in expected_assets {
+        let src = public_dir.join(name);
+        assert!(
+            src.is_file(),
+            "missing required public asset: {}",
+            src.display()
+        );
+        std::fs::copy(&src, dist_dir.join(name)).unwrap();
+    }
+
+    let state = test_state().await;
+    let app = app_router_with_dist(state, &dist_dir);
+
+    for (name, allowed_mimes) in expected_assets {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/{name}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+        assert_eq!(parts.status, StatusCode::OK, "failed to serve /{name}");
+        let ct = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            allowed_mimes.iter().any(|mime| ct.starts_with(mime)),
+            "unexpected content-type for /{name}: {ct}"
+        );
+        assert_ne!(
+            bytes.as_ref(),
+            sentinel_html.as_bytes(),
+            "/{name} unexpectedly fell back to index.html"
+        );
+        assert_eq!(
+            bytes.as_ref(),
+            std::fs::read(public_dir.join(name)).unwrap().as_slice(),
+            "/{name} body mismatch"
+        );
+    }
+
+    // Unknown non-API path falls back to index.html via not_found_service
+    let (status, _, body) = call(&app, Method::GET, "/unknown-spa-view", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, sentinel_html);
+
+    let _ = std::fs::remove_dir_all(&dist_dir);
+}

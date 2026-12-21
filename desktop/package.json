@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "main": "main.cjs",
   "scripts": {
-    "package": "electron-packager . Netward --platform=darwin --arch=arm64 --out=../target/desktop --overwrite --asar && electron-packager . Netward --platform=win32 --arch=x64 --out=../target/desktop --overwrite --asar"
+    "package": "electron-packager . Netward --platform=darwin --arch=arm64 --icon=assets/icon.icns --out=../target/desktop --overwrite --asar && electron-packager . Netward --platform=win32 --arch=x64 --icon=assets/icon.ico --out=../target/desktop --overwrite --asar"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",

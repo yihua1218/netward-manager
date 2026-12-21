@@ -40,11 +40,10 @@ pre {
 .brand-mark {
   width: 28px;
   height: 28px;
-  border-radius: 7px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: linear-gradient(135deg, #0071e3, #20a67a);
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+  border-radius: 6px;
 }
 
 .login-compact {
