@@ -7,7 +7,7 @@ The workflow in `.github/workflows/docker-image.yml` performs:
 3. Local Docker image build and loopback SPA/API smoke.
 4. Docker image push to GitHub Container Registry on pushes to main, master or matching version tags.
 
-Pull requests, manual runs and pushes to yihua1218/netward-remediation build and test the image without logging into the registry or publishing it.
+Pull requests and manual runs build and test the image without logging into the registry or publishing it.
 
 There is intentionally no staging deployment step yet.
 

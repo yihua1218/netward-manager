@@ -72,7 +72,7 @@ Use `--dry-run` or omit `--yes` to review before writing. Existing target files 
 
 ## Data Safety
 
-Runtime state is stored in local SQLite by default. Private keys are not copied into generated SSH config. OpenVPN config collection redacts common secret-bearing fields before storing raw config previews.
+Runtime state is stored in local SQLite by default. Private keys are not copied into generated SSH config. OpenVPN inspection records only sanitized metadata (config existence, mode, protocol, interface type, port, and service status) without storing raw config previews or secret-bearing fields.
 
 Web never replaces or restores a shared SSH configuration. See the [SSH config guide](docs/SSH-CONFIG.md).
 

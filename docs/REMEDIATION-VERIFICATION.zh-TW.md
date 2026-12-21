@@ -1,6 +1,6 @@
 # Netward Manager 修正與合成驗收
 
-範圍為 Orca 隔離工作樹 `/Users/yihua/orca/workspaces/netward-manager/netward-remediation`，分支 `yihua1218/netward-remediation`，前輪審查基線 `5f76b7caa876421587342b0103a54dff5b8b4652`。未切換或修改原 main，未接觸實機、正式 SSH 設定、正式資料庫、設備、帳號、服務或部署，未推送。本文的地址、帳號、觀測及郵件皆為合成資料。
+範圍為隔離工作樹（分支 `yihua1218/netward-remediation`，前輪審查基線 `5f76b7caa876421587342b0103a54dff5b8b4652`）。未切換或修改原 main，未接觸實機、正式 SSH 設定、正式資料庫、設備、帳號、服務或部署，未推送。本文的地址、帳號、觀測及郵件皆為合成資料。
 
 ## 逐項對照
 

@@ -33,4 +33,4 @@ NETWARD_HOST_SEARCH_OUTPUT=output/playwright cargo test --locked host_search_bro
 NETWARD_HOST_SEARCH_OUTPUT=output/playwright node scripts/host-search-browser.cjs desktop
 ```
 
-驗收證據已封存至 `/Volumes/Expansion/M1-Archive/Projects/TestEvidence/orca/workspaces/netward-manager/netward-host-search/target/host-search-acceptance.tar`。SHA-256 為 `10f03f98b558f3f7f4485cbff3993f09733849af589553227a8fad8b62732467`。封存後已解開逐檔比對，Disk_Usage 索引標記為 `verified_copy`，本機證據保留供候選審閱。
+本輪驗收證據封存檔（`host-search-acceptance.tar`，SHA-256：`10f03f98b558f3f7f4485cbff3993f09733849af589553227a8fad8b62732467`）另存於版本庫外的封存儲存位置，並已解開逐檔驗證完整性；可依上述指令於本機重新產出至 `target/host-search-acceptance/` 或自訂輸出目錄。
