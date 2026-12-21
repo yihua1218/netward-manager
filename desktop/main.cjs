@@ -221,7 +221,12 @@ async function sync() {
       if (old !== null && text !== old)
         atomic(join(folder, "netward.previous"), old);
       if (text !== old) atomic(path, text);
-      device = { ...device, revision: data.revision, hash: hash(text) };
+      device = {
+        ...device,
+        revision: data.revision,
+        hash: hash(text),
+        lastReceivedAt: new Date().toISOString(),
+      };
       await writePrivate("device", device);
       await report("ok");
     }
@@ -244,6 +249,8 @@ local("status", () => ({
   paired: !!device,
   paused: device?.paused,
   path: join(dir(), "netward.conf"),
+  revision: device?.revision,
+  lastReceivedAt: device?.lastReceivedAt,
 }));
 local("pair", async (code) => {
   if (device || pairing || !/^[a-f0-9]{64}$/.test(code))
