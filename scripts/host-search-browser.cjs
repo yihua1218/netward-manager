@@ -23,9 +23,7 @@ async function searchFlow(page, capture) {
     parent.getByRole("button", { name: exact(label) });
   const dialog = (name) => page.getByRole("dialog", { name, exact: true });
   const assertFocus = async () => {
-    await page.waitForFunction(
-      () => document.activeElement?.getAttribute("aria-label") === "搜尋條件",
-    );
+    await search.locator('input[aria-label="搜尋條件"]:focus').waitFor();
   };
   await assertFocus();
   for (const value of ["studio builder", "2001:db8::20", "builder", "ipv6"]) {
