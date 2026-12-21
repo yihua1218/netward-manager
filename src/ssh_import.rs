@@ -1,9 +1,8 @@
 use crate::config::Config;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportReport {
@@ -14,6 +13,8 @@ pub struct ImportReport {
     pub source_port: u16,
     pub hosts_imported: usize,
     pub keys_imported: usize,
+    pub missing_paths: Vec<String>,
+    pub omitted_options: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -33,7 +34,6 @@ struct PublicKey {
     path: String,
     key_type: String,
     public_key: String,
-    comment: Option<String>,
 }
 
 pub async fn import_from_config(
@@ -58,152 +58,269 @@ pub async fn import_initial_host(
     config: &Config,
     owner_email: &str,
 ) -> Result<ImportReport> {
-    let source_host = config
-        .initial_ssh_host
-        .clone()
-        .unwrap_or_else(|| local_hostname());
-    let source_user = config
-        .initial_ssh_user
-        .clone()
-        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()));
-    let source_id = uuid::Uuid::new_v4().to_string();
-    let config_paths_json = serde_json::to_string(&config.initial_ssh_config_paths)?;
-
-    sqlx::query(
-        "INSERT INTO ssh_import_sources (id, owner_email, source_label, source_host, source_user, source_port, config_paths, key_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner_email, source_label, source_host, source_user, source_port)
-         DO UPDATE SET config_paths = excluded.config_paths, key_dir = excluded.key_dir, imported_at = CURRENT_TIMESTAMP",
-    )
-    .bind(&source_id)
-    .bind(owner_email)
-    .bind(&config.initial_ssh_source_label)
-    .bind(&source_host)
-    .bind(&source_user)
-    .bind(i64::from(config.initial_ssh_port))
-    .bind(config_paths_json)
-    .bind(&config.initial_ssh_key_dir)
-    .execute(pool)
-    .await?;
-
-    let source_id: String = sqlx::query_scalar(
-        "SELECT id FROM ssh_import_sources WHERE owner_email = ? AND source_label = ? AND source_host = ? AND source_user = ? AND source_port = ?",
-    )
-    .bind(owner_email)
-    .bind(&config.initial_ssh_source_label)
-    .bind(&source_host)
-    .bind(&source_user)
-    .bind(i64::from(config.initial_ssh_port))
-    .fetch_one(pool)
-    .await?;
-
-    let mut hosts_imported = 0;
+    if config.initial_ssh_host.is_some() {
+        return Err(anyhow!(
+            "use the dedicated probe profile to import from remote hosts"
+        ));
+    }
+    let source = Source {
+        owner: owner_email,
+        label: &config.initial_ssh_source_label,
+        host: "operator-configured",
+        user: "operator-configured",
+        port: 22,
+    };
+    let mut report = ImportReport {
+        owner_email: owner_email.into(),
+        source_label: source.label.into(),
+        source_host: source.host.into(),
+        source_user: source.user.into(),
+        source_port: 22,
+        keys_imported: 0,
+        hosts_imported: 0,
+        missing_paths: vec![],
+        omitted_options: vec![],
+    };
+    let mut documents = Vec::new();
     for path in &config.initial_ssh_config_paths {
-        if let Some(content) = read_source_file(config, path).await? {
-            for host in parse_ssh_config(&content) {
-                for alias in &host.aliases {
-                    if alias.contains('*') || alias.contains('?') {
-                        continue;
-                    }
-                    sqlx::query(
-                        "INSERT INTO ssh_host_entries
-                         (id, owner_email, source_id, source_label, source_host, source_user, source_port, alias, host_name, ssh_user, ssh_port, identity_file, proxy_jump, options_json)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                         ON CONFLICT(owner_email, source_id, alias) DO UPDATE SET
-                         host_name = excluded.host_name, ssh_user = excluded.ssh_user, ssh_port = excluded.ssh_port,
-                         identity_file = excluded.identity_file, proxy_jump = excluded.proxy_jump, options_json = excluded.options_json,
-                         imported_at = CURRENT_TIMESTAMP",
-                    )
-                    .bind(uuid::Uuid::new_v4().to_string())
-                    .bind(owner_email)
-                    .bind(&source_id)
-                    .bind(&config.initial_ssh_source_label)
-                    .bind(&source_host)
-                    .bind(&source_user)
-                    .bind(i64::from(config.initial_ssh_port))
-                    .bind(alias)
-                    .bind(parsed_option(&host.options, "hostname"))
-                    .bind(parsed_option(&host.options, "user"))
-                    .bind(parsed_option(&host.options, "port").and_then(|v| v.parse::<i64>().ok()))
-                    .bind(parsed_option(&host.options, "identityfile"))
-                    .bind(parsed_option(&host.options, "proxyjump"))
-                    .bind(serde_json::to_string(&host.options)?)
-                    .execute(pool)
-                    .await?;
-                    hosts_imported += 1;
-                }
+        match tokio::fs::read_to_string(expand_local_path(path)).await {
+            Ok(text) => documents.push((path.as_str(), text)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                report.missing_paths.push(path.clone())
             }
+            Err(err) => return Err(err.into()),
         }
     }
-
-    let mut keys_imported = 0;
-    for key in read_public_keys(config).await? {
-        sqlx::query(
+    if documents.is_empty() {
+        return Ok(report);
+    }
+    let keys = read_public_keys(config).await?;
+    let mut tx = pool.begin().await?;
+    let (source_id, hosts, omitted) =
+        persist_documents(&mut tx, &source, "operator", &documents).await?;
+    report.hosts_imported = hosts;
+    report.omitted_options = omitted;
+    for key in keys {
+        let Some(fingerprint) = fingerprint(&key.public_key) else {
+            continue;
+        };
+        report.keys_imported += sqlx::query(
             "INSERT INTO ssh_key_inventory
              (id, owner_email, source_id, source_label, source_host, source_user, source_port, key_path, key_type, public_key, comment, fingerprint)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
              ON CONFLICT(owner_email, source_id, key_path) DO UPDATE SET key_type = excluded.key_type,
-             public_key = excluded.public_key, comment = excluded.comment, fingerprint = excluded.fingerprint,
-             imported_at = CURRENT_TIMESTAMP",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(owner_email)
-        .bind(&source_id)
-        .bind(&config.initial_ssh_source_label)
-        .bind(&source_host)
-        .bind(&source_user)
-        .bind(i64::from(config.initial_ssh_port))
-        .bind(&key.path)
-        .bind(&key.key_type)
-        .bind(&key.public_key)
-        .bind(&key.comment)
-        .bind(fingerprint(&key.public_key))
-        .execute(pool)
-        .await?;
-        keys_imported += 1;
+             public_key = excluded.public_key, comment = NULL, fingerprint = excluded.fingerprint, imported_at = CURRENT_TIMESTAMP")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(source.owner).bind(&source_id).bind(source.label)
+            .bind(source.host).bind(source.user).bind(source.port).bind(&key.path).bind(&key.key_type)
+            .bind(&key.public_key).bind(fingerprint).execute(&mut *tx).await?.rows_affected() as usize;
     }
-
-    Ok(ImportReport {
-        owner_email: owner_email.to_string(),
-        source_label: config.initial_ssh_source_label.clone(),
-        source_host,
-        source_user,
-        source_port: config.initial_ssh_port,
-        hosts_imported,
-        keys_imported,
-    })
+    tx.commit().await?;
+    Ok(report)
 }
 
-pub fn parse_ssh_config(content: &str) -> Vec<ParsedHost> {
-    let mut hosts = Vec::new();
-    let mut current: Option<ParsedHost> = None;
+pub struct Source<'a> {
+    pub owner: &'a str,
+    pub label: &'a str,
+    pub host: &'a str,
+    pub user: &'a str,
+    pub port: i64,
+}
+
+pub async fn persist_documents(
+    tx: &mut Transaction<'_, Sqlite>,
+    source: &Source<'_>,
+    scope: &str,
+    documents: &[(&str, String)],
+) -> Result<(String, usize, Vec<String>)> {
+    use std::collections::BTreeSet;
+    let source_id: String = sqlx::query_scalar(
+        "INSERT INTO ssh_import_sources (id,owner_email,source_label,source_host,source_user,source_port,config_paths,key_dir)
+         VALUES (?,?,?,?,?,?,?,'') ON CONFLICT(owner_email,source_label,source_host,source_user,source_port)
+         DO UPDATE SET config_paths = excluded.config_paths, imported_at = CURRENT_TIMESTAMP RETURNING id")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(source.owner).bind(source.label)
+        .bind(source.host).bind(source.user).bind(source.port)
+        .bind(serde_json::to_string(&documents.iter().map(|(path,_)| *path).collect::<Vec<_>>())?)
+        .fetch_one(&mut **tx).await?;
+    let mut seen = BTreeSet::new();
+    let mut warnings = BTreeSet::new();
+    let mut written = 0;
+    for (path, text) in documents {
+        let (hosts, omitted) = parse_safe_config(text)?;
+        warnings.extend(omitted.iter().cloned());
+        sqlx::query(
+            "INSERT INTO ssh_config_documents (id,owner_email,scope,source_label,source_host,source_user,source_port,path,content,host_count,issues_json)
+             VALUES (?,?,?,?,?,?,?,?,'',?,?) ON CONFLICT(owner_email,scope,source_label,path) DO UPDATE SET
+             content = '', host_count = excluded.host_count, issues_json = excluded.issues_json, captured_at = CURRENT_TIMESTAMP")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(source.owner).bind(scope).bind(source.label)
+            .bind(source.host).bind(source.user).bind(source.port).bind(path).bind(hosts.len() as i64)
+            .bind(serde_json::to_string(&omitted)?).execute(&mut **tx).await?;
+        for host in hosts {
+            let alias = &host.aliases[0];
+            if !seen.insert(alias.to_ascii_lowercase()) {
+                return Err(anyhow!("duplicate explicit alias across source documents"));
+            }
+            let options = &host.options;
+            written += sqlx::query(
+                "INSERT INTO ssh_host_entries (id,owner_email,source_id,source_label,source_host,source_user,source_port,alias,host_name,ssh_user,ssh_port,identity_file,proxy_jump,options_json)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,source_id,alias) DO UPDATE SET
+                 source_label = excluded.source_label, host_name = excluded.host_name, ssh_user = excluded.ssh_user, ssh_port = excluded.ssh_port,
+                 identity_file = excluded.identity_file, proxy_jump = excluded.proxy_jump, options_json = excluded.options_json, imported_at = CURRENT_TIMESTAMP")
+                .bind(uuid::Uuid::new_v4().to_string()).bind(source.owner).bind(&source_id).bind(source.label)
+                .bind(source.host).bind(source.user).bind(source.port).bind(alias)
+                .bind(parsed_option(options,"hostname").unwrap_or(alias)).bind(parsed_option(options,"user"))
+                .bind(parsed_option(options,"port").and_then(|v| v.parse::<u16>().ok()).map(i64::from))
+                .bind(parsed_option(options,"identityfile")).bind(parsed_option(options,"proxyjump"))
+                .bind(serde_json::to_string(options)?).execute(&mut **tx).await?.rows_affected() as usize;
+        }
+    }
+    Ok((source_id, written, warnings.into_iter().collect()))
+}
+
+fn parse_safe_config(content: &str) -> Result<(Vec<ParsedHost>, Vec<String>)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut blocks = Vec::new();
+    let mut current = ParsedHost {
+        aliases: vec!["*".into()],
+        options: vec![],
+    };
+    let mut candidates = BTreeSet::new();
+    let mut omitted = BTreeSet::new();
     for raw in content.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let Some((key, value)) = split_option(line) else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case("host") {
-            if let Some(host) = current.take() {
-                hosts.push(host);
+        let (key, value) =
+            split_option(line).ok_or_else(|| anyhow!("unsupported SSH config syntax"))?;
+        let key = key.to_ascii_lowercase();
+        match key.as_str() {
+            "include" | "match" => {
+                return Err(anyhow!(
+                    "Include/Match must be resolved by the operator into an explicit source list"
+                ))
             }
-            current = Some(ParsedHost {
-                aliases: value.split_whitespace().map(|v| v.to_string()).collect(),
-                options: Vec::new(),
-            });
-        } else if let Some(host) = current.as_mut() {
-            host.options.push(ParsedOption {
-                key: key.to_string(),
-                value: value.to_string(),
-            });
+            "host" => {
+                blocks.push(current);
+                let aliases = value
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>();
+                if aliases
+                    .iter()
+                    .any(|alias| alias != "*" && !crate::probe::safe_atom(alias))
+                {
+                    return Err(anyhow!("unsupported SSH Host pattern"));
+                }
+                candidates.extend(aliases.iter().filter(|alias| *alias != "*").cloned());
+                current = ParsedHost {
+                    aliases,
+                    options: vec![],
+                };
+            }
+            _ => {
+                let safe = match key.as_str() {
+                    "hostname" => crate::probe::endpoint(value).is_some(),
+                    "user" => crate::probe::safe_atom(value),
+                    "port" => value.parse::<u16>().is_ok_and(|v| v > 0),
+                    "identityfile" => safe_path(value),
+                    "proxyjump" => safe_jump(value),
+                    "serveraliveinterval" => value.parse::<u16>().is_ok(),
+                    _ => false,
+                };
+                if safe {
+                    current.options.push(ParsedOption {
+                        key,
+                        value: value.into(),
+                    });
+                } else {
+                    if matches!(
+                        key.as_str(),
+                        "hostname"
+                            | "user"
+                            | "port"
+                            | "identityfile"
+                            | "proxyjump"
+                            | "proxycommand"
+                            | "canonicalizehostname"
+                    ) {
+                        return Err(anyhow!(
+                            "connection behavior must be represented in explicit SSH inventory"
+                        ));
+                    }
+                    omitted.insert("non_inventory_option_omitted".to_string());
+                }
+            }
         }
     }
-    if let Some(host) = current {
-        hosts.push(host);
+    blocks.push(current);
+    let hosts = candidates
+        .into_iter()
+        .map(|alias| {
+            let mut options = BTreeMap::new();
+            for block in &blocks {
+                if block
+                    .aliases
+                    .iter()
+                    .any(|candidate| candidate == "*" || candidate == &alias)
+                {
+                    for option in &block.options {
+                        options.entry(&option.key).or_insert_with(|| option.clone());
+                    }
+                }
+            }
+            ParsedHost {
+                aliases: vec![alias],
+                options: options.into_values().collect(),
+            }
+        })
+        .collect();
+    Ok((hosts, omitted.into_iter().collect()))
+}
+
+pub fn safe_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"/_-.~".contains(&ch))
+}
+
+pub fn safe_jump(value: &str) -> bool {
+    if value == "none" {
+        return true;
     }
-    hosts
+    !value.is_empty()
+        && value.len() <= 512
+        && value.split(',').all(|jump| {
+            let (user, target) = jump
+                .split_once('@')
+                .map_or((None, jump), |(u, h)| (Some(u), h));
+            if user.is_some_and(|u| !crate::probe::safe_atom(u)) {
+                return false;
+            }
+            let (host, port) = if let Some(rest) = target.strip_prefix('[') {
+                let Some((host, suffix)) = rest.split_once(']') else {
+                    return false;
+                };
+                (
+                    host,
+                    suffix.strip_prefix(':').or_else(|| {
+                        if suffix.is_empty() {
+                            None
+                        } else {
+                            Some("")
+                        }
+                    }),
+                )
+            } else if let Some((host, port)) = target.split_once(':') {
+                (host, Some(port))
+            } else {
+                (target, None)
+            };
+            crate::probe::endpoint(host).is_some()
+                && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|v| v > 0))
+        })
 }
 
 pub fn parsed_option<'a>(options: &'a [ParsedOption], key: &str) -> Option<&'a str> {
@@ -214,80 +331,35 @@ pub fn parsed_option<'a>(options: &'a [ParsedOption], key: &str) -> Option<&'a s
 }
 
 fn split_option(line: &str) -> Option<(&str, &str)> {
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let key = parts.next()?.trim();
-    let value = parts.next()?.trim();
-    if key.is_empty() || value.is_empty() {
-        None
-    } else {
-        Some((key, value))
-    }
-}
-
-async fn read_source_file(config: &Config, path: &str) -> Result<Option<String>> {
-    if config.initial_ssh_host.is_some() {
-        let remote = expand_remote_path(path);
-        let output = ssh_command(config, &format!("cat {}", shell_quote(&remote))).await?;
-        if output.trim().is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(output))
-        }
-    } else {
-        let path = expand_local_path(path);
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            Ok(Some(tokio::fs::read_to_string(path).await?))
-        } else {
-            Ok(None)
-        }
-    }
+    let index = line.find(|ch: char| ch.is_ascii_whitespace() || ch == '=')?;
+    let key = &line[..index];
+    let value = line[index..].trim_start().trim_start_matches('=').trim();
+    (!key.is_empty() && !value.is_empty()).then_some((key, value))
 }
 
 async fn read_public_keys(config: &Config) -> Result<Vec<PublicKey>> {
-    if config.initial_ssh_host.is_some() {
-        let dir = expand_remote_path(&config.initial_ssh_key_dir);
-        let script = format!(
-            "find {} -maxdepth 1 -type f -name '*.pub' -print -exec cat {{}} \\;",
-            shell_quote(&dir)
-        );
-        parse_remote_find_output(&ssh_command(config, &script).await?)
-    } else {
-        let mut out = Vec::new();
-        let dir = expand_local_path(&config.initial_ssh_key_dir);
-        let mut entries = match tokio::fs::read_dir(&dir).await {
-            Ok(entries) => entries,
-            Err(_) => return Ok(out),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.extension().and_then(|v| v.to_str()) != Some("pub") {
-                continue;
-            }
-            if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                if let Some(key) = parse_public_key(path.to_string_lossy().as_ref(), &content) {
-                    out.push(key);
-                }
-            }
-        }
-        Ok(out)
+    let mut out = Vec::new();
+    if config.initial_ssh_key_dir.is_empty() {
+        return Ok(out);
     }
-}
-
-fn parse_remote_find_output(output: &str) -> Result<Vec<PublicKey>> {
-    let mut keys = Vec::new();
-    let mut current_path: Option<String> = None;
-    for line in output.lines() {
-        if line.ends_with(".pub") && !line.starts_with("ssh-") {
-            current_path = Some(line.to_string());
+    let dir = expand_local_path(&config.initial_ssh_key_dir);
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(err.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("pub") {
             continue;
         }
-        if let Some(path) = current_path.take() {
-            if let Some(key) = parse_public_key(&path, line) {
-                keys.push(key);
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            if let Some(key) = parse_public_key(path.to_string_lossy().as_ref(), &content) {
+                out.push(key);
             }
         }
     }
-    Ok(keys)
+    Ok(out)
 }
 
 fn parse_public_key(path: &str, content: &str) -> Option<PublicKey> {
@@ -298,49 +370,85 @@ fn parse_public_key(path: &str, content: &str) -> Option<PublicKey> {
     let mut parts = line.split_whitespace();
     let key_type = parts.next()?.to_string();
     let blob = parts.next()?.to_string();
-    let comment = parts.collect::<Vec<_>>().join(" ");
     Some(PublicKey {
         path: path.to_string(),
         key_type,
         public_key: format!("{} {}", line.split_whitespace().next()?, blob),
-        comment: if comment.is_empty() {
-            None
-        } else {
-            Some(comment)
-        },
     })
 }
 
-async fn ssh_command(config: &Config, remote_command: &str) -> Result<String> {
-    let host = config
-        .initial_ssh_host
-        .as_deref()
-        .ok_or_else(|| anyhow!("missing SSH host"))?;
-    let user = config.initial_ssh_user.as_deref().unwrap_or("root");
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-p")
-        .arg(config.initial_ssh_port.to_string())
-        .arg("-o")
-        .arg("BatchMode=yes");
-    if let Some(identity_file) = config.initial_ssh_identity_file.as_deref() {
-        cmd.arg("-i").arg(expand_local_path(identity_file));
+pub fn fingerprint(public_key: &str) -> Option<String> {
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        Engine,
+    };
+    use sha2::{Digest, Sha256};
+    let mut parts = public_key.split_whitespace();
+    let kind = parts.next()?;
+    let encoded = parts.next()?;
+    let blob = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .ok()?;
+    let size = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    if blob.get(4..4_usize.checked_add(size)?)? != kind.as_bytes() || blob.len() <= 4 + size {
+        return None;
     }
-    cmd.arg(format!("{user}@{host}")).arg(remote_command);
-    let output = cmd.output().await?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "ssh import command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Some(format!(
+        "SHA256:{}",
+        STANDARD_NO_PAD.encode(Sha256::digest(blob))
+    ))
 }
 
-fn fingerprint(public_key: &str) -> Option<String> {
-    Some(format!(
-        "inline:{}",
-        public_key.chars().take(24).collect::<String>()
-    ))
+pub fn parse_authorized_key(line: &str) -> Option<(String, String, String)> {
+    // Split at unquoted whitespace so command="..." and other options cannot be mistaken for key material.
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if ch.is_whitespace() && !quoted && !escaped {
+            if let Some(begin) = start.take() {
+                tokens.push(&line[begin..index]);
+            }
+        } else {
+            start.get_or_insert(index);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && quoted {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            }
+        }
+        if tokens.len() >= 3 {
+            break;
+        }
+    }
+    if let Some(begin) = start {
+        if tokens.len() < 3 {
+            tokens.push(&line[begin..]);
+        }
+    }
+    for index in 0..=1 {
+        let Some(kind) = tokens.get(index) else {
+            continue;
+        };
+        if !["ssh-", "ecdsa-", "sk-"]
+            .iter()
+            .any(|prefix| kind.starts_with(prefix))
+        {
+            continue;
+        }
+        let Some(blob) = tokens.get(index + 1) else {
+            continue;
+        };
+        let key = format!("{kind} {blob}");
+        if let Some(print) = fingerprint(&key) {
+            return Some(((*kind).to_string(), key, print));
+        }
+    }
+    None
 }
 
 fn expand_local_path(path: &str) -> PathBuf {
@@ -350,18 +458,4 @@ fn expand_local_path(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
-}
-
-fn expand_remote_path(path: &str) -> String {
-    path.to_string()
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn local_hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "localhost".to_string())
 }

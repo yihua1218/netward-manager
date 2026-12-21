@@ -45,13 +45,13 @@ pub fn validate_inventory(inv: &Inventory) -> ValidationReport {
             );
         }
         for alias in aliases_for_host(host) {
-            if let Some(existing) = aliases.insert(alias.clone(), host.name.clone()) {
+            if let Some(existing) = aliases.insert(alias.to_ascii_lowercase(), host.name.clone()) {
                 push(
                     &mut issues,
-                    "warning",
+                    "error",
                     "duplicate_alias",
                     &format!(
-                        "SSH alias '{}' is used by '{}' and '{}'; generated config will keep the first matching profile",
+                        "SSH alias '{}' is used by '{}' and '{}'; choose distinct aliases before generation",
                         alias, existing, host.name
                     ),
                 );
@@ -164,8 +164,8 @@ pub fn render_ssh_config(inv: &Inventory) -> String {
             let alias_suffix = user.alias_suffix.as_deref().unwrap_or(&user.user);
             let aliases = available_aliases(
                 aliases_for_render(host, &multi_user_hostnames)
-                .into_iter()
-                .map(|alias| format!("{alias}-{alias_suffix}"))
+                    .into_iter()
+                    .map(|alias| format!("{alias}-{alias_suffix}"))
                     .collect::<Vec<_>>(),
                 &mut used_aliases,
             );
@@ -212,7 +212,7 @@ fn canonical_hosts(hosts: &[Host]) -> Vec<Host> {
 
 fn host_render_signature(host: &Host) -> String {
     serde_json::json!({
-        "host_name": host.host_name,
+        "host_name": host.host_name.as_deref().unwrap_or(&host.name),
         "network": host.network,
         "users": host.users,
         "port": host.port,

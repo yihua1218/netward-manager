@@ -1,18 +1,22 @@
-mod ai;
+mod autosync;
 mod backup;
 mod config;
 mod db;
 mod inventory;
+mod managed;
 mod models;
+mod network_observation;
+mod probe;
 mod ssh_config;
 mod ssh_import;
 mod topology;
 mod web;
+mod workstation;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use inventory::{Inventory, InventorySummary};
-use similar::{ChangeTag, TextDiff};
+use similar::TextDiff;
 use ssh_config::{render_ssh_config, validate_inventory};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -32,8 +36,29 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage the same SSH catalog as the Web interface.
+    Center(managed::Options),
+    /// Pair and run a background SSH configuration subscriber.
+    Auto(autosync::Options),
+    /// Local OpenSSH Match helper for explicitly configured alternate paths.
+    Reachable {
+        address: std::net::IpAddr,
+        port: u16,
+    },
     Init,
     Inventory,
+    /// Collect a read-only workstation snapshot from explicitly selected targets.
+    Workstation {
+        /// Inspect the machine running this CLI.
+        #[arg(long)]
+        local: bool,
+        /// Inspect one OpenSSH alias. Repeat to select more aliases.
+        #[arg(long = "ssh", value_name = "ALIAS")]
+        aliases: Vec<String>,
+        /// Inspect one OpenSSH alias using the Windows collector directly.
+        #[arg(long = "windows-ssh", value_name = "ALIAS")]
+        windows_aliases: Vec<String>,
+    },
     Router,
     Vpn,
     Ssh {
@@ -78,15 +103,36 @@ enum ConfigCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv().ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+    if let Command::Reachable { address, port } = cli.command {
+        let ok = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::new(address, port),
+            std::time::Duration::from_millis(700),
+        )
+        .is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if !matches!(
+        cli.command,
+        Command::Workstation { .. } | Command::Center(_) | Command::Auto(_)
+    ) {
+        dotenvy::dotenv().ok();
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
+
     match cli.command {
+        Command::Reachable { .. } => unreachable!(),
+        Command::Auto(opts) => autosync::run(opts).await,
+        Command::Center(opts) => managed::run(opts).await,
         Command::Init => init_repo(&cli.repo).await,
         Command::Inventory => print_summary(&cli.repo, cli.json).await,
+        Command::Workstation {
+            local,
+            aliases,
+            windows_aliases,
+        } => workstation::run(local, aliases, windows_aliases, cli.json).await,
         Command::Router => print_router_summary(&cli.repo, cli.json).await,
         Command::Vpn => print_vpn_summary(&cli.repo, cli.json).await,
         Command::Ssh { command } => match command {
@@ -179,18 +225,29 @@ async fn preview_config(repo: &Path) -> Result<()> {
 }
 
 async fn diff_config(repo: &Path, target: Option<PathBuf>) -> Result<()> {
-    let desired = render_ssh_config(&load(repo).await?);
-    let target = target.unwrap_or_else(default_generated_config_path);
-    let current = tokio::fs::read_to_string(&target).await.unwrap_or_default();
-    let diff = TextDiff::from_lines(&current, &desired);
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "-",
-            ChangeTag::Insert => "+",
-            ChangeTag::Equal => " ",
-        };
-        print!("{sign}{change}");
+    let inv = load(repo).await?;
+    if validate_inventory(&inv).has_errors() {
+        bail!("refusing to diff invalid YAML inventory");
     }
+    let desired = render_ssh_config(&inv);
+    let target = target.unwrap_or_else(default_generated_config_path);
+    let current = match tokio::fs::read_to_string(&target).await {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("read baseline {}", target.display())),
+    };
+    let source = repo.join("inventory/netward.yaml");
+    eprintln!(
+        "CLI source: {} | baseline/target: {}",
+        source.display(),
+        target.display()
+    );
+    let diff = TextDiff::from_lines(&current, &desired);
+    print!(
+        "{}",
+        diff.unified_diff()
+            .header("CLI target baseline", "CLI YAML-generated preview")
+    );
     Ok(())
 }
 

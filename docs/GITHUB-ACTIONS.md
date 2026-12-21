@@ -3,11 +3,11 @@
 The workflow in `.github/workflows/docker-image.yml` performs:
 
 1. Frontend install and build.
-2. Rust build and test.
-3. Docker image build.
-4. Docker image push to GitHub Container Registry on branch/tag pushes.
+2. Locked Rust build and synthetic tests, plus a socket-only PostgreSQL mirror and selective restore fixture.
+3. Local Docker image build and loopback SPA/API smoke.
+4. Docker image push to GitHub Container Registry on pushes to main, master or matching version tags.
 
-Pull requests build the Docker image without pushing it.
+Pull requests and manual runs build and test the image without logging into the registry or publishing it.
 
 There is intentionally no staging deployment step yet.
 

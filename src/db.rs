@@ -19,7 +19,9 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
         }
     }
 
-    let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+    let options = SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(true)
+        .pragma("secure_delete", "ON");
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
         .connect_with(options)
@@ -30,11 +32,37 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
 }
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS ai_clients(id TEXT PRIMARY KEY,owner TEXT NOT NULL,code_hash TEXT UNIQUE,token_hash TEXT UNIQUE,expires INTEGER NOT NULL)").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS sso_pending(binding TEXT PRIMARY KEY,nonce TEXT NOT NULL,verifier TEXT NOT NULL,expires INTEGER NOT NULL)").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS sso_identities(subject TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE)").execute(pool).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sync_devices (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+        code_hash TEXT UNIQUE, token_hash TEXT UNIQUE, expires INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+        seen TEXT, UNIQUE(owner,name))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ssh_revisions (
+        owner TEXT NOT NULL, revision INTEGER NOT NULL, published INTEGER NOT NULL,
+        entries TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(owner,revision))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ssh_receipts (
+        owner TEXT NOT NULL, client TEXT NOT NULL, revision INTEGER NOT NULL,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner,client))",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY NOT NULL,
             email TEXT UNIQUE NOT NULL,
-            magic_token TEXT,
             role TEXT NOT NULL DEFAULT 'user',
             display_name TEXT,
             preferred_language TEXT NOT NULL DEFAULT 'zh-TW',
@@ -328,15 +356,10 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
             host_alias TEXT NOT NULL,
             config_path TEXT NOT NULL,
             mode TEXT,
-            enabled TEXT,
             status TEXT,
             proto TEXT,
             dev TEXT,
-            remote TEXT,
             local_port TEXT,
-            tunnel_network TEXT,
-            routes_json TEXT NOT NULL DEFAULT '[]',
-            raw_config TEXT NOT NULL,
             captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(owner_email, host_entry_id, config_path)
         );",
@@ -384,6 +407,12 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     .await?;
 
     for migration in [
+        "ALTER TABLE host_authorized_keys ADD COLUMN revoked_at TEXT",
+        "ALTER TABLE host_network_interfaces ADD COLUMN admin_up BOOLEAN",
+        "ALTER TABLE host_network_interfaces ADD COLUMN link_state TEXT",
+        "ALTER TABLE host_network_routes ADD COLUMN route_scope TEXT",
+        "ALTER TABLE host_network_routes ADD COLUMN metric INTEGER",
+        "ALTER TABLE host_network_routes ADD COLUMN table_name TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN ip_family TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN network_cidr TEXT",
         "ALTER TABLE host_network_interfaces ADD COLUMN gateway_ip TEXT",
@@ -409,6 +438,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    migrate_security(pool).await?;
+
     seed_setting(pool, "backup.enabled", "false").await?;
     seed_setting(pool, "backup.interval_seconds", "3600").await?;
     seed_setting(pool, "auth.guest_access", "summary_only").await?;
@@ -426,38 +457,183 @@ async fn seed_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn get_user(pool: &SqlitePool, email: &str) -> Result<Option<User>> {
-    Ok(
-        sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = ?")
-            .bind(email)
-            .fetch_optional(pool)
-            .await?,
+async fn migrate_security(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS security_migrations (name TEXT PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS pending_login (email TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)",
+        "CREATE TABLE IF NOT EXISTS host_key_revocations (id TEXT PRIMARY KEY, owner_email TEXT NOT NULL, host_entry_id TEXT NOT NULL, fingerprint TEXT, revoked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS ssh_merge_members (owner_email TEXT NOT NULL, merged_id TEXT NOT NULL, original_id TEXT NOT NULL, PRIMARY KEY(owner_email,merged_id,original_id))",
+        "CREATE TABLE IF NOT EXISTS host_probe_sections (owner_email TEXT NOT NULL, host_entry_id TEXT NOT NULL, section TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, good_at TEXT, good_source TEXT, PRIMARY KEY(owner_email, host_entry_id, section))",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    let first = sqlx::query(
+        "INSERT OR IGNORE INTO security_migrations VALUES ('minimal_credentials_and_vpn_v1')",
     )
-}
-
-pub async fn upsert_magic_token(
-    pool: &SqlitePool,
-    email: &str,
-    role: &str,
-    token: &str,
-) -> Result<()> {
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users (id, email, magic_token, role) VALUES (?, ?, ?, ?)
-         ON CONFLICT(email) DO UPDATE SET magic_token = excluded.magic_token, role = excluded.role, updated_at = CURRENT_TIMESTAMP",
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if first {
+        for sql in [
+            "DELETE FROM host_openvpn_configs",
+            "DELETE FROM assistant_chat_logs",
+            "UPDATE user_problem_reports SET details = '' WHERE category = 'assistant-feedback'",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await?;
+        }
+    }
+    if sqlx::query("INSERT OR IGNORE INTO security_migrations VALUES ('orphan_quarantine_v1')")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 1
+    {
+        // Leave ambiguous history intact, never infer a parent from a mutable alias.
+        sqlx::query("UPDATE ssh_host_entries SET archived_at=COALESCE(archived_at,CURRENT_TIMESTAMP)
+            WHERE NOT EXISTS (SELECT 1 FROM ssh_import_sources s WHERE s.id=ssh_host_entries.source_id AND s.owner_email=ssh_host_entries.owner_email)")
+            .execute(&mut *tx).await?;
+        sqlx::query("UPDATE ssh_config_documents SET content='' WHERE content != ''")
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (table, column) in [
+        ("users", "magic_token"),
+        ("host_openvpn_configs", "raw_config"),
+        ("host_openvpn_configs", "enabled"),
+        ("host_openvpn_configs", "remote"),
+        ("host_openvpn_configs", "routes_json"),
+        ("host_openvpn_configs", "tunnel_network"),
+    ] {
+        let names = sqlx::query_scalar::<_, String>(&format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        ))
+        .fetch_all(&mut *tx)
+        .await?;
+        if names.iter().any(|name| name == column) {
+            sqlx::query(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if sqlx::query(
+        "INSERT OR IGNORE INTO security_migrations VALUES ('purge_legacy_device_ids_v1')",
     )
-    .bind(id)
-    .bind(email)
-    .bind(token)
-    .bind(role)
-    .execute(pool)
-    .await?;
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1
+    {
+        sqlx::query("UPDATE ssh_host_entries SET probed_machine_id=NULL WHERE probed_machine_id NOT LIKE 'digest:%'")
+            .execute(&mut *tx).await?;
+    }
+    if sqlx::query(
+        "INSERT OR IGNORE INTO security_migrations VALUES ('retire_legacy_raw_probe_data_v1')",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1
+    {
+        // Old collectors stored complete command transcripts and unclassified options.
+        // Typed endpoints/keys/jumps and structured observations remain available.
+        for sql in [
+            "DELETE FROM host_network_snapshots",
+            "UPDATE ssh_host_entries SET options_json='[]'",
+            "DELETE FROM router_topology_observations WHERE source = 'uci-network'",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    if first {
+        // Truncate a local WAL when possible; pre-existing external copies are not covered.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
-pub async fn clear_magic_token(pool: &SqlitePool, user_id: &str) -> Result<()> {
-    sqlx::query("UPDATE users SET magic_token = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(user_id)
+fn digest(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+pub async fn issue_magic_token(pool: &SqlitePool, email: &str, token: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query("DELETE FROM pending_login WHERE expires_at <= ?")
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    // Limit outstanding work and credential churn per mailbox.
+    let result = sqlx::query(
+        "INSERT INTO pending_login (email, digest, issued_at, expires_at)
+         SELECT ?, ?, ?, ? WHERE (SELECT count(*) FROM pending_login) < 1000
+         ON CONFLICT(email) DO UPDATE SET digest = excluded.digest, issued_at = excluded.issued_at, expires_at = excluded.expires_at
+         WHERE pending_login.issued_at <= ?"
+    ).bind(email).bind(digest(token)).bind(now).bind(now + 900).bind(now - 60)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn discard_magic_token(pool: &SqlitePool, token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM pending_login WHERE digest = ?")
+        .bind(digest(token))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn redeem_magic_token(
+    pool: &SqlitePool,
+    token: &str,
+    session: &str,
+    age: i64,
+    previous: Option<&str>,
+) -> Result<Option<User>> {
+    let mut tx = pool.begin().await?;
+    let now = chrono::Utc::now().timestamp();
+    let email = sqlx::query_scalar::<_, String>(
+        "DELETE FROM pending_login WHERE digest = ? AND expires_at > ? RETURNING email",
+    )
+    .bind(digest(token))
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(email) = email else {
+        return Ok(None);
+    };
+    let user = sqlx::query_as::<_, User>("INSERT INTO users (id,email) VALUES (?,?) ON CONFLICT(email) DO UPDATE SET updated_at = CURRENT_TIMESTAMP RETURNING id,email,role,display_name,preferred_language,created_at,updated_at")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(email).fetch_one(&mut *tx).await?;
+    sqlx::query("DELETE FROM sessions WHERE expires_at <= ? OR digest = ?")
+        .bind(now)
+        .bind(previous.map(digest))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO sessions VALUES (?,?,?)")
+        .bind(digest(session))
+        .bind(&user.id)
+        .bind(now + age)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(user))
+}
+
+pub async fn session_user(pool: &SqlitePool, session: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as::<_, User>("SELECT u.id,u.email,u.role,u.display_name,u.preferred_language,u.created_at,u.updated_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.digest = ? AND s.expires_at > ?")
+        .bind(digest(session)).bind(chrono::Utc::now().timestamp()).fetch_optional(pool).await?)
+}
+
+pub async fn delete_session(pool: &SqlitePool, session: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE digest = ?")
+        .bind(digest(session))
         .execute(pool)
         .await?;
     Ok(())
@@ -477,33 +653,6 @@ pub async fn backup_runs(pool: &SqlitePool) -> Result<Vec<BackupRun>> {
     )
     .fetch_all(pool)
     .await?)
-}
-
-pub async fn store_inventory_snapshot(
-    pool: &SqlitePool,
-    owner_email: &str,
-    source_path: &str,
-    content: &str,
-    content_json: &str,
-) -> Result<()> {
-    let id = if owner_email.is_empty() {
-        "guest-summary".to_string()
-    } else {
-        format!("user:{owner_email}")
-    };
-    sqlx::query(
-        "INSERT INTO inventory_documents (id, owner_email, source_path, content, content_json)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET owner_email = excluded.owner_email, source_path = excluded.source_path, content = excluded.content, content_json = excluded.content_json, updated_at = CURRENT_TIMESTAMP",
-    )
-    .bind(id)
-    .bind(owner_email)
-    .bind(source_path)
-    .bind(content)
-    .bind(content_json)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 pub async fn update_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {

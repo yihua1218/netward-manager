@@ -1,3 +1,6 @@
+import Center from './Center';
+import HostSearch, { matchesHost, type HostAction } from './HostSearch';
+import { inventoryHost, WebHostActions } from './HostActions';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -55,7 +58,7 @@ import {
 } from '@ant-design/icons';
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from './AuthContext';
+import { useAuth, type User } from './AuthContext';
 import { TopologyPage } from './pages/TopologyPage';
 
 const { Header, Content, Footer } = Layout;
@@ -63,6 +66,7 @@ const { Title, Paragraph, Text } = Typography;
 const PATH_TO_KEY: Record<string, string> = {
   '/': 'dashboard',
   '/dashboard': 'dashboard',
+  '/center': 'center',
   '/inventory': 'inventory',
   '/topology': 'networks',
   '/config': 'settings',
@@ -75,6 +79,7 @@ const PATH_TO_KEY: Record<string, string> = {
 };
 const KEY_TO_PATH: Record<string, string> = {
   dashboard: '/dashboard',
+  center: '/center',
   inventory: '/inventory',
   networks: '/networks',
   validation: '/validation',
@@ -93,14 +98,18 @@ type Inventory = {
   trust_relationships: Array<Record<string, any>>;
 };
 type NetworkReport = {
+  snapshot_version?: string,
   networks: Array<Record<string, any>>;
   routes: Array<Record<string, any>>;
+  hosts?: Array<Record<string, any>>;
+  interfaces?: Array<Record<string, any>>;
   vpns: Array<Record<string, any>>;
   router_clients: Array<Record<string, any>>;
   router_topology: Array<Record<string, any>>;
 };
 type Summary = {
   networks: number;
+  network_status?: 'observed' | 'unknown';
   routers: number;
   hosts: number;
   identities: number;
@@ -146,61 +155,90 @@ const emptyInventory: Inventory = {
 
 const App: React.FC = () => {
   const { t, i18n } = useTranslation();
-  const { user, loading: authLoading, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
+  const { user, status: authStatus, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
+  const [loginMethod, setLoginMethod] = useState<'checking' | 'sso' | 'email' | 'error'>('checking');
+  const loadLoginMethod = async () => {
+    setLoginMethod('checking');
+    try {
+      const { data } = await axios.get('/api/auth/options', { timeout: 15000 });
+      if (typeof data?.sso !== 'boolean') throw new Error('Invalid login options');
+      setLoginMethod(data.sso ? 'sso' : 'email');
+    } catch {
+      setLoginMethod('error');
+    }
+  };
+  useEffect(() => {
+    if (authStatus === 'guest') void loadLoginMethod();
+  }, [authStatus]);
   const [active, setActive] = useState(PATH_TO_KEY[window.location.pathname] || 'dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
   const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
+  const [dataOwner, setDataOwner] = useState<User | null>(null);
+  const [detailsReady, setDetailsReady] = useState(false);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [problemReports, setProblemReports] = useState<ProblemReport[]>([]);
   const [config, setConfig] = useState('');
-  const [diff, setDiff] = useState('');
+  const [configVersion, setConfigVersion] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
   const [loading, setLoading] = useState(false);
   const [loginSending, setLoginSending] = useState(false);
   const [error, setError] = useState('');
   const verificationStarted = useRef(false);
+  const loadEpoch = useRef(0);
+  const currentDataUser = useRef<User | null>(null);
 
   const load = async () => {
+    if (!user || currentDataUser.current !== user) return;
+    const request = ++loadEpoch.current;
+    setDataOwner(user);
     setLoading(true);
     setError('');
+    setSummary(null);
+    setDetailsReady(false);
+    if (dataOwner !== user) {
+      setInventory(emptyInventory);
+      setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
+      setConfig('');
+      setConfigVersion('');
+      setSettings(null);
+      setProblemReports([]);
+    }
+
+    const params = authParams();
+    const summaryRequest = axios.get<Summary>('/api/summary', { params }).then(({ data }) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid summary');
+      if (request === loadEpoch.current) setSummary(data);
+    }).catch(() => {
+      if (request === loadEpoch.current) setError(t('dashboard_data_failed'));
+    });
+
     try {
-      const summaryRes = await axios.get('/api/summary', { params: authParams() });
-      setSummary(summaryRes.data);
-
-      if (!user) {
-        setInventory(emptyInventory);
-        setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
-        setConfig('');
-        setDiff('');
-        setSettings(null);
-        setProblemReports([]);
-        return;
-      }
-
-      const [inventoryRes, networkRes, previewRes, diffRes, reportsRes] = await Promise.all([
-        axios.get('/api/inventory', { params: authParams() }),
-        axios.get('/api/networks', { params: authParams() }),
-        axios.get('/api/config/preview', { params: authParams() }),
-        axios.get('/api/config/diff', { params: authParams() }),
-        axios.get('/api/problem-reports', { params: authParams() }),
+      const [inventoryRes, networkRes, previewRes, reportsRes] = await Promise.all([
+        axios.get('/api/inventory', { params }),
+        axios.get('/api/networks', { params }),
+        axios.get('/api/config/preview', { params }),
+        axios.get('/api/problem-reports', { params }),
       ]);
+      if (request !== loadEpoch.current) return;
       setInventory(inventoryRes.data);
       setNetworkReport(networkRes.data || { networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
       setConfig(previewRes.data.config || '');
-      setDiff(diffRes.data.diff || '');
+      setConfigVersion(previewRes.data.version || '');
       setProblemReports(reportsRes.data.reports || []);
+      setDetailsReady(true);
 
       if (user.role === 'admin') {
-        const settingsRes = await axios.get('/api/settings', { params: authParams() });
-        setSettings(settingsRes.data);
+        const settingsRes = await axios.get('/api/settings', { params });
+        if (request === loadEpoch.current) setSettings(settingsRes.data);
       } else {
         setSettings(null);
       }
     } catch (err: any) {
-      setError(err?.response?.data?.error || 'Unable to load Netward data.');
+      if (request === loadEpoch.current) setError(err?.response?.data?.error || 'Unable to load Netward data.');
     } finally {
-      setLoading(false);
+      await summaryRequest;
+      if (request === loadEpoch.current) setLoading(false);
     }
   };
 
@@ -209,14 +247,16 @@ const App: React.FC = () => {
   }, [active, t]);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(window.location.hash.slice(1));
     const token = params.get('token');
     if (window.location.pathname === '/login' && token && !verificationStarted.current) {
       verificationStarted.current = true;
+      window.history.replaceState({}, '', '/login');
       verifyToken(token)
         .then(() => {
-          window.history.replaceState({}, '', KEY_TO_PATH.dashboard);
-          setActive('dashboard');
+          const destination = params.get('next') === 'center' ? 'center' : 'dashboard';
+          window.history.replaceState({}, '', KEY_TO_PATH[destination]);
+          setActive(destination);
           message.success('Successfully logged in.');
         })
         .catch(() => message.error('Invalid or expired login link.'));
@@ -224,8 +264,13 @@ const App: React.FC = () => {
   }, [verifyToken]);
 
   useEffect(() => {
-    if (!authLoading) load();
-  }, [authLoading, user?.email, user?.role]);
+    currentDataUser.current = user;
+    if (user) void load();
+    return () => {
+      currentDataUser.current = null;
+      ++loadEpoch.current;
+    };
+  }, [user]);
 
   const initInventory = async () => {
     try {
@@ -238,6 +283,7 @@ const App: React.FC = () => {
   };
 
   const navigateTo = (key: string) => {
+    if (active === 'center' && key !== active && !window.dispatchEvent(new Event('netward-leave', { cancelable: true }))) return;
     setActive(key);
     window.history.pushState({}, '', KEY_TO_PATH[key] || '/dashboard');
   };
@@ -246,12 +292,8 @@ const App: React.FC = () => {
     if (!loginEmail.trim()) return;
     setLoginSending(true);
     try {
-      const res = await requestMagicLink(loginEmail);
-      if (res?.status === 'ok_debug') {
-        message.info('Magic link logged by server.');
-      } else {
-        message.success('Magic link sent.');
-      }
+      await requestMagicLink(loginEmail);
+      message.success('Check your inbox for the sign-in link.');
     } catch {
       message.error('Failed to request login link.');
     } finally {
@@ -287,29 +329,33 @@ const App: React.FC = () => {
     ],
   };
 
-  const issues = summary?.validation?.issues || [];
+  const hasCurrentData = Boolean(user && dataOwner === user);
+  const currentSummary = hasCurrentData ? summary : null;
+  const validation = currentSummary?.validation?.issues;
+  const hasValidation = Array.isArray(validation);
+  const issues = hasValidation ? validation : [];
   const errorCount = issues.filter((i) => i.severity === 'error').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
 
   const metricCards = useMemo(
     () => [
-      { title: t('networks'), value: summary?.networks || 0, icon: <PartitionOutlined /> },
-      { title: t('routers'), value: summary?.routers || 0, icon: <CloudServerOutlined /> },
-      { title: t('ssh_hosts'), value: summary?.hosts || 0, icon: <ApiOutlined /> },
-      { title: t('identities'), value: summary?.identities || 0, icon: <KeyOutlined /> },
-      { title: t('vpn_profiles'), value: summary?.vpn_profiles || 0, icon: <BranchesOutlined /> },
-      { title: t('trust_links'), value: summary?.trust_relationships || 0, icon: <SafetyCertificateOutlined /> },
-      { title: t('users'), value: summary?.users || 0, icon: <TeamOutlined /> },
-      { title: t('archived_hosts'), value: summary?.archived_hosts || 0, icon: <LockOutlined /> },
-      { title: t('duplicate_hosts'), value: summary?.duplicate_hosts || 0, icon: <ApiOutlined /> },
-      { title: t('merge_suggestions'), value: summary?.merge_suggestions || 0, icon: <BranchesOutlined /> },
+      { title: t('networks'), value: currentSummary?.network_status === 'observed' ? currentSummary.networks ?? '—' : '—', icon: <PartitionOutlined /> },
+      { title: t('routers'), value: currentSummary?.routers ?? '—', icon: <CloudServerOutlined /> },
+      { title: t('ssh_hosts'), value: currentSummary?.hosts ?? '—', icon: <ApiOutlined /> },
+      { title: t('identities'), value: currentSummary?.identities ?? '—', icon: <KeyOutlined /> },
+      { title: t('vpn_profiles'), value: currentSummary?.vpn_profiles ?? '—', icon: <BranchesOutlined /> },
+      { title: t('trust_links'), value: currentSummary?.trust_relationships ?? '—', icon: <SafetyCertificateOutlined /> },
+      { title: t('archived_hosts'), value: currentSummary?.archived_hosts ?? '—', icon: <LockOutlined /> },
+      { title: t('duplicate_hosts'), value: currentSummary?.duplicate_hosts ?? '—', icon: <ApiOutlined /> },
+      { title: t('merge_suggestions'), value: currentSummary?.merge_suggestions ?? '—', icon: <BranchesOutlined /> },
     ],
-    [summary, t],
+    [currentSummary, t],
   );
 
   const menuItems = [
     { key: 'dashboard', icon: <DashboardOutlined />, label: t('dashboard') },
     ...(user ? [
+      { key: 'center', icon: <CodeOutlined />, label: 'SSH 中心' },
       { key: 'inventory', icon: <PartitionOutlined />, label: t('inventory') },
       { key: 'networks', icon: <BranchesOutlined />, label: t('networks') },
       { key: 'validation', icon: <CheckCircleOutlined />, label: t('validation') },
@@ -350,63 +396,92 @@ const App: React.FC = () => {
             style={{ flex: 1, minWidth: 0, borderBottom: 0, background: 'transparent' }}
             items={menuItems}
           />
-          {user ? (
+          {user && <GlobalWebHostSearch key={user.id} rows={hasCurrentData ? inventory.hosts : []}
+            ready={hasCurrentData && detailsReady} refresh={load} />}
+          {user && (
             <Space>
               <Tag color={user.role === 'admin' ? 'blue' : 'green'}>{user.role}</Tag>
               <Text className="user-email">{user.email}</Text>
-              <Button icon={<LogoutOutlined />} onClick={logout} />
+              <Button aria-label={t('logout')} icon={<LogoutOutlined />} onClick={() => logout().catch(() => message.error('Logout failed. Retry to end the server session.'))} />
             </Space>
-          ) : (
-            <Space.Compact className="login-compact">
-              <Input
-                placeholder="email@example.com"
-                value={loginEmail}
-                onChange={(event) => setLoginEmail(event.target.value)}
-                onPressEnter={handleLogin}
-              />
-              <Button type="primary" icon={<LoginOutlined />} loading={loginSending} onClick={handleLogin}>
-                {t('login')}
-              </Button>
-            </Space.Compact>
           )}
           <Dropdown menu={languageMenu} placement="bottomRight">
             <Button type="text" icon={<GlobalOutlined />}>{i18n.language === 'en' ? 'EN' : '繁中'}</Button>
           </Dropdown>
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={load} />
+          <Button aria-label={t('refresh')} icon={<ReloadOutlined />} loading={hasCurrentData && loading} onClick={user ? load : refreshUser} />
         </Header>
         <Content className="content">
-          {error && (
+          {hasCurrentData && error && (
             <Alert
               type="warning"
               showIcon
               message={t('data_not_ready')}
               description={error}
-              action={<Button type="primary" onClick={initInventory}>{t('initialize')}</Button>}
+              action={user?.role === 'admin' && <Button type="primary" onClick={initInventory}>{t('initialize')}</Button>}
               style={{ marginBottom: 18 }}
             />
           )}
-          {active === 'dashboard' && (
+          {authStatus === 'checking' && (
+            <Alert type="info" showIcon message={t('session_checking')} />
+          )}
+          {authStatus === 'error' && (
+            <Alert type="error" showIcon message={t('session_check_failed')}
+              action={<Button onClick={refreshUser}>{t('retry')}</Button>} />
+          )}
+          {authStatus === 'guest' && (
+            <Card style={{ maxWidth: 620, margin: '60px auto' }}>
+              <Title level={2}>{t('session_missing')}</Title>
+              {loginMethod === 'checking' && <Paragraph>{t('login_options_loading')}</Paragraph>}
+              {loginMethod === 'error' && (
+                <Alert type="warning" showIcon message={t('login_options_failed')}
+                  action={<Button onClick={loadLoginMethod}>{t('retry')}</Button>} />
+              )}
+              {loginMethod === 'sso' && (
+                <>
+                  <Paragraph>{t('session_missing_sso')}</Paragraph>
+                  <Button size="large" type="primary" href="/api/auth/start" icon={<LoginOutlined />}>{t('login_yihua')}</Button>
+                </>
+              )}
+              {loginMethod === 'email' && (
+                <Space.Compact className="login-compact">
+                  <Input
+                    aria-label={t('email')}
+                    placeholder="email@example.com"
+                    value={loginEmail}
+                    onChange={(event) => setLoginEmail(event.target.value)}
+                    onPressEnter={handleLogin}
+                  />
+                  <Button type="primary" icon={<LoginOutlined />} loading={loginSending} onClick={handleLogin}>
+                    {t('login')}
+                  </Button>
+                </Space.Compact>
+              )}
+            </Card>
+          )}
+          {active === 'dashboard' && user && (
             <Dashboard
+              key={user.id}
               metrics={metricCards}
-              errorCount={errorCount}
-              warningCount={warningCount}
-              inventory={inventory}
-              isGuest={!user}
-              reports={problemReports}
-              isAdmin={user?.role === 'admin'}
+              errorCount={hasValidation ? errorCount : null}
+              warningCount={hasValidation ? warningCount : null}
+              inventory={hasCurrentData && detailsReady ? inventory : null}
+              reports={hasCurrentData && detailsReady ? problemReports : null}
+              isAdmin={user.role === 'admin'}
+              loading={!hasCurrentData || loading}
               onOpenValidation={() => navigateTo('validation')}
               onRefresh={load}
             />
           )}
           {active === 'assistant' && <AssistantPage />}
-          {active === 'inventory' && user && <InventoryView inventory={inventory} />}
-          {active === 'networks' && user && <NetworksPage report={networkReport} />}
-          {active === 'validation' && user && <ValidationView issues={issues} />}
-          {active === 'settings' && user && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} diff={diff} inventory={inventory} networkReport={networkReport} />}
-          {active === 'about' && <AboutView summary={summary} />}
+          {active === 'center' && user && <Center key={user.email} demo={location.hostname==='127.0.0.1' && user.email==='demo@netward.invalid'} />}
+          {active === 'inventory' && user && hasCurrentData && <InventoryView inventory={inventory} refresh={load} />}
+          {active === 'networks' && user && hasCurrentData && <NetworksPage report={networkReport} />}
+          {active === 'validation' && user && hasCurrentData && <ValidationView issues={issues} />}
+          {active === 'settings' && user && hasCurrentData && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} configVersion={configVersion} inventory={inventory} networkReport={networkReport} />}
+          {active === 'about' && <AboutView summary={currentSummary} />}
         </Content>
         <Footer style={{ textAlign: 'center', background: 'transparent' }}>
-          Netward Manager / 網境管家 · guest summary, user inventory, admin settings
+          Netward Manager / 網境管家
         </Footer>
       </Layout>
     </ConfigProvider>
@@ -418,27 +493,27 @@ function Dashboard({
   errorCount,
   warningCount,
   inventory,
-  isGuest,
   reports,
   isAdmin,
+  loading,
   onOpenValidation,
   onRefresh,
 }: {
-  metrics: Array<{ title: string; value: number; icon: React.ReactNode }>;
-  errorCount: number;
-  warningCount: number;
-  inventory: Inventory;
-  isGuest: boolean;
-  reports: ProblemReport[];
-  isAdmin?: boolean;
+  metrics: Array<{ title: string; value: number | string; icon: React.ReactNode }>;
+  errorCount: number | null;
+  warningCount: number | null;
+  inventory: Inventory | null;
+  reports: ProblemReport[] | null;
+  isAdmin: boolean;
+  loading: boolean;
   onOpenValidation: () => void;
   onRefresh: () => void;
 }) {
   const { t } = useTranslation();
   const { authParams } = useAuth();
   const [reportReplies, setReportReplies] = useState<Record<string, string>>({});
-  const unreadReports = reports.filter((report) => !report.read_at).length;
-  const openReports = reports.filter((report) => report.status !== 'closed' && report.status !== 'handled').length;
+  const unreadReports = reports?.filter((report) => !report.read_at).length;
+  const openReports = reports?.filter((report) => report.status !== 'closed' && report.status !== 'handled').length;
   const updateReport = async (report: ProblemReport, status: string, adminReply?: string) => {
     await axios.put(`/api/problem-reports/${report.id}`, {
       status,
@@ -457,15 +532,7 @@ function Dashboard({
           Central inventory for routers, VPN profiles, SSH hosts, identities, and trust relationships.
         </Paragraph>
       </div>
-      {isGuest && (
-        <Alert
-          type="info"
-          showIcon
-          message={t('guest_view')}
-          description={t('guest_view_desc')}
-          style={{ marginBottom: 18 }}
-        />
-      )}
+      {loading && <Alert type="info" showIcon message={t('dashboard_data_loading')} style={{ marginBottom: 18 }} />}
       <Row gutter={[16, 16]} className="metric-row">
         {metrics.map((metric) => (
           <Col xs={12} md={8} xl={4} key={metric.title}>
@@ -479,17 +546,19 @@ function Dashboard({
         <Col xs={24} lg={15}>
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
             <Card title={t('readiness')} className="soft-card">
-              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
-                  <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
-                </Button>
-                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
-                  <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
-                </Button>
-                <Text type="secondary">{t('database_hint')}</Text>
-              </Space>
+              {errorCount === null || warningCount === null ? <Text>{t('validation_unavailable')}</Text> : (
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                    <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
+                  </Button>
+                  <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                    <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
+                  </Button>
+                  <Text type="secondary">{t('database_hint')}</Text>
+                </Space>
+              )}
             </Card>
-            {!isGuest && (
+            {inventory && (
               <Card title="Recent Inventory" className="soft-card table-card">
                 <Table
                   size="small"
@@ -517,7 +586,7 @@ function Dashboard({
         </Col>
         <Col xs={24} lg={15}>
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            {!isGuest && (
+            {reports && (
               <Card title={isAdmin ? t('all_problem_reports') : t('my_problem_reports')} className="soft-card table-card">
                 <Table
                   size="small"
@@ -593,7 +662,6 @@ function AboutView({ summary }: { summary: Summary | null }) {
     try {
       await axios.post('/api/problem-reports', {
         ...report,
-        email: user?.email,
       });
       message.success(t('report_submitted'));
       setReport({ category: 'bug', subject: '', details: '' });
@@ -631,7 +699,7 @@ function AboutView({ summary }: { summary: Summary | null }) {
               <Text><strong>{t('version')}:</strong> {about?.version || '-'}</Text>
               <Text><strong>{t('auth')}:</strong> {about?.auth || '-'}</Text>
               <Text><strong>{t('database')}:</strong> {about?.database || '-'}</Text>
-              <Text><strong>{t('users')}:</strong> {summary?.users || 0}</Text>
+              <Text><strong>{t('users')}:</strong> {summary?.users ?? '—'}</Text>
               <Text><strong>{t('assistant')}:</strong> {about?.assistant_name || 'Netward Assistant'}</Text>
               <Text type="secondary">{about?.assistant_scope || t('assistant_scope')}</Text>
             </Space>
@@ -689,7 +757,6 @@ type AssistantMessage = {
   debug?: any;
 };
 
-const ASSISTANT_STORAGE_KEY_PREFIX = 'netward_assistant_chat_';
 const ASSISTANT_GUEST_NAME_KEY = 'netward_assistant_guest_name';
 
 function AssistantPage() {
@@ -711,20 +778,11 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [guestName, setGuestName] = useState(() => localStorage.getItem(ASSISTANT_GUEST_NAME_KEY) || '');
-  const [nameModalOpen, setNameModalOpen] = useState(false);
-  const [tempName, setTempName] = useState(guestName);
-  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
-  const [feedbackMessageId, setFeedbackMessageId] = useState<string | null>(null);
-  const [feedbackSuggestion, setFeedbackSuggestion] = useState('');
-  const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const saved = loadAssistantMessages(user?.email);
-    if (saved.length) {
-      setMessages(saved);
-      return;
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('netward_assistant_chat_') || key === ASSISTANT_GUEST_NAME_KEY) localStorage.removeItem(key);
     }
     setMessages([{
       id: createMessageId(),
@@ -734,11 +792,6 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
     }]);
   }, [t, user?.email]);
 
-  useEffect(() => {
-    if (messages.length) {
-      localStorage.setItem(assistantStorageKey(user?.email), JSON.stringify(messages));
-    }
-  }, [messages, user?.email]);
 
   useEffect(() => {
     if (listRef.current) {
@@ -754,9 +807,7 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
     setLoading(true);
     try {
       const res = await axios.post('/api/assistant/chat', {
-        email: user?.email,
         message: text,
-        guest_name: !user ? guestName : undefined,
       });
       setMessages((prev) => [...prev, {
         id: createMessageId(),
@@ -776,19 +827,10 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
     }
   };
 
-  const saveGuestName = () => {
-    localStorage.setItem(ASSISTANT_GUEST_NAME_KEY, tempName);
-    setGuestName(tempName);
-    setNameModalOpen(false);
-  };
-
-  const submitFeedback = async (target: AssistantMessage, rating: 'up' | 'down', suggestion?: string) => {
+  const submitFeedback = async (target: AssistantMessage, rating: 'up' | 'down') => {
     try {
       await axios.post('/api/assistant/feedback', {
-        email: user?.email,
-        ai_reply: target.text,
         rating,
-        suggestion,
       });
       setMessages((prev) => prev.map((msg) => msg.id === target.id ? { ...msg, feedback: rating, feedback_submitted: true } : msg));
       message.success(t('assistant_feedback_saved'));
@@ -798,28 +840,7 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
   };
 
   const onFeedbackClick = (target: AssistantMessage, rating: 'up' | 'down') => {
-    if (target.feedback_submitted) return;
-    if (rating === 'up') {
-      submitFeedback(target, 'up');
-      return;
-    }
-    setFeedbackMessageId(target.id);
-    setFeedbackSuggestion('');
-    setFeedbackModalOpen(true);
-  };
-
-  const submitDownFeedback = async (withSuggestion: boolean) => {
-    const target = messages.find((msg) => msg.id === feedbackMessageId && msg.sender === 'ai');
-    if (!target) {
-      setFeedbackModalOpen(false);
-      return;
-    }
-    setSubmittingFeedback(true);
-    await submitFeedback(target, 'down', withSuggestion ? feedbackSuggestion.trim() || undefined : undefined);
-    setSubmittingFeedback(false);
-    setFeedbackModalOpen(false);
-    setFeedbackMessageId(null);
-    setFeedbackSuggestion('');
+    if (user && !target.feedback_submitted) void submitFeedback(target, rating);
   };
 
   const cardTitle = (
@@ -829,16 +850,6 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
         <span>{t('assistant')}</span>
         {!user && <Tag>{t('guest_view')}</Tag>}
       </Space>
-      {!user && (
-        <Button
-          type="text"
-          size="small"
-          icon={<EditOutlined />}
-          onClick={() => { setTempName(guestName); setNameModalOpen(true); }}
-        >
-          {guestName ? guestName : t('set_nickname')}
-        </Button>
-      )}
     </div>
   );
 
@@ -879,7 +890,7 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
                       {msg.sender === 'ai' && !!msg.tokens && <Tag bordered={false} icon={<FieldBinaryOutlined />}>{msg.tokens} tokens</Tag>}
                       {msg.sender === 'ai' && durationSec && <Tag bordered={false} icon={<ClockCircleOutlined />}>{durationSec}s</Tag>}
                       {msg.sender === 'ai' && msg.source && <Tag bordered={false}>{msg.source}</Tag>}
-                      {msg.sender === 'ai' && (
+                      {user && msg.sender === 'ai' && (
                         <Space size={2}>
                           <Button type={msg.feedback === 'up' ? 'primary' : 'text'} size="small" icon={<LikeOutlined />} disabled={msg.feedback_submitted} onClick={() => onFeedbackClick(msg, 'up')} />
                           <Button type={msg.feedback === 'down' ? 'primary' : 'text'} danger={msg.feedback === 'down'} size="small" icon={<DislikeOutlined />} disabled={msg.feedback_submitted} onClick={() => onFeedbackClick(msg, 'down')} />
@@ -904,43 +915,12 @@ function AssistantCard({ compact = false }: { compact?: boolean }) {
           disabled={loading}
         />
       </div>
-      <Modal title={t('set_nickname')} open={nameModalOpen} onOk={saveGuestName} onCancel={() => setNameModalOpen(false)} okText={t('save')} cancelText={t('cancel')}>
-        <Input value={tempName} onChange={(event) => setTempName(event.target.value)} onPressEnter={saveGuestName} autoFocus />
-        <Paragraph type="secondary" style={{ marginTop: 12 }}>{t('nickname_hint')}</Paragraph>
-      </Modal>
-      <Modal
-        title={t('assistant_feedback_title')}
-        open={feedbackModalOpen}
-        onCancel={() => submitDownFeedback(false)}
-        footer={[
-          <Button key="skip" disabled={submittingFeedback} onClick={() => submitDownFeedback(false)}>{t('skip_suggestion')}</Button>,
-          <Button key="submit" type="primary" loading={submittingFeedback} onClick={() => submitDownFeedback(true)}>{t('submit_feedback')}</Button>,
-        ]}
-      >
-        <Paragraph>{t('assistant_feedback_prompt')}</Paragraph>
-        <Input.TextArea rows={4} value={feedbackSuggestion} onChange={(event) => setFeedbackSuggestion(event.target.value)} placeholder={t('assistant_feedback_placeholder')} />
-      </Modal>
     </Card>
   );
 }
 
 function createMessageId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function assistantStorageKey(email?: string) {
-  return `${ASSISTANT_STORAGE_KEY_PREFIX}${email || 'guest'}`;
-}
-
-function loadAssistantMessages(email?: string): AssistantMessage[] {
-  try {
-    const raw = localStorage.getItem(assistantStorageKey(email));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as AssistantMessage[];
-    return parsed.map((msg) => ({ ...msg, id: msg.id || createMessageId() }));
-  } catch {
-    return [];
-  }
 }
 
 function MessageContent({ text }: { text: string }) {
@@ -977,14 +957,25 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
   });
 }
 
-function InventoryView({ inventory }: { inventory: Inventory }) {
+function GlobalWebHostSearch({ rows, ready, refresh }: {
+  rows: Inventory['hosts']; ready: boolean; refresh: () => Promise<void>;
+}) {
+  const [action, setAction] = useState<HostAction>();
+  const hosts = useMemo(() => rows.map(inventoryHost), [rows]);
+  return <>
+    <HostSearch rows={hosts} ready={ready} scope="帳號資產清單" onAction={setAction} actionOpen={!!action} />
+    <WebHostActions rows={hosts} action={action} close={() => setAction(undefined)} refresh={refresh} />
+  </>;
+}
+
+function InventoryView({ inventory, refresh }: { inventory: Inventory; refresh: () => Promise<void> }) {
   const { t } = useTranslation();
   return (
     <>
       <Title level={2}>{t('inventory')}</Title>
       <Tabs
         items={[
-          { key: 'hosts', label: t('ssh_hosts'), children: <SshHostsView rows={inventory.hosts} /> },
+          { key: 'hosts', label: t('ssh_hosts'), children: <SshHostsView rows={inventory.hosts} refresh={refresh} /> },
           { key: 'routers', label: t('routers'), children: <RoutersView rows={inventory.routers} /> },
           { key: 'identities', label: t('identities'), children: <IdentitiesView rows={inventory.identities} /> },
           { key: 'trust', label: t('trust_links'), children: <GenericTable rows={inventory.trust_relationships} /> },
@@ -1002,143 +993,123 @@ function NetworksPage({ report }: { report: NetworkReport }) {
         <Title level={2}>{t('networks')}</Title>
         <Paragraph type="secondary">{t('network_identity_hint')}</Paragraph>
       </div>
-      <NetworksView report={report} />
+      <Tabs defaultActiveKey="observed" items={[
+        { key: 'observed', label: t('hosts'), children: <ObservedHosts report={report} /> },
+        { key: 'topology', label: t('topology_graph'), children: <TopologyPage embedded /> },
+        { key: 'openwrt', label: t('router_topology_observations'), children: <RouterTopologyObservationsView rows={report.router_topology || []} /> },
+      ]} />
     </Space>
   );
 }
 
-function ConfigView({ config, diff }: { config: string; diff: string }) {
-  const { t } = useTranslation();
-  const { authParams } = useAuth();
-  const [backups, setBackups] = useState<any>({ backups: [], remote_configs: [], current: null });
+function ObservedHosts({ report }: { report: NetworkReport }) {
+  const { i18n } = useTranslation();
+  const zh = i18n.language.toLowerCase().startsWith('zh');
+  const [query, setQuery] = useState('');
+  const labels: Record<string, string> = zh ? {
+    ok: '成功', empty: '已確認零筆', not_authorized: '未配置授權', denied: '拒絕', error: '失敗', timeout: '逾時',
+    connection_unverified: '未能驗證連線／登入', authentication_denied: 'SSH 認證被拒', host_key_unverified: '主機金鑰未驗證',
+    ssh_refused: 'SSH 連線遭拒', ssh_responded: 'SSH 有回應', connection_refused: '連線遭拒', unsupported: '不支援', not_requested: '未要求', not_applicable: '不適用', unknown: '未知',
+  } : {};
+  const fmt = (value?: string) => labels[value || 'unknown'] || value || 'unknown';
+  const hosts = (report.hosts || []).filter(row => [row.alias, row.endpoint, row.source_label, row.ssh_user].some(value => String(value || '').toLowerCase().includes(query.toLowerCase())));
+  return <Space direction="vertical" style={{ width: '100%' }}>
+    <Alert type="info" message={zh ? '到 Inventory 選取已授權主機執行探查。表格保留最後成功資料與時間，SSH 成功不等於 VPN 或路由已驗通。時間為 UTC。' : 'Select authorized entries in Inventory to probe. Failed probes keep the last good data and timestamps. SSH login does not verify VPN connectivity or routing. Times are UTC.'} />
+    {report.snapshot_version && <Text type="secondary">Snapshot {report.snapshot_version}</Text>}
+    <Input.Search value={query} onChange={e => setQuery(e.target.value)} placeholder={zh ? '依別名、端點、來源或帳號搜尋' : 'Filter by alias, endpoint, source or account'} />
+    <Table rowKey="id" dataSource={hosts} size="small" scroll={{ x: 900 }} columns={[
+      { title: zh ? '別名' : 'Alias', dataIndex: 'alias' },
+      { title: zh ? '端點與來源' : 'Endpoint and source', render: (_, row) => <>{row.ssh_user || '?'} @ {row.endpoint || row.alias} · {row.ssh_port || 22}<br/>{row.source_label}{row.proxy_jump ? ` · via ${row.proxy_jump}` : ''}</> },
+      { title: zh ? '平台' : 'Platform', render: (_, row) => row.platform || fmt() },
+      { title: zh ? '可達／登入' : 'Reachable / login', render: (_, row) => <Tag color={row.sections?.login?.status === 'ok' ? 'green' : undefined}>{fmt(row.sections?.login?.status)}</Tag> },
+      { title: zh ? '可達證據' : 'Reachability evidence', render: (_, row) => fmt(row.reachability) },
+      { title: zh ? '最後成功／最後失敗' : 'Last login / last failure', render: (_, row) => <>{row.last_success_at || '—'}<br/>{row.last_failure_at || '—'}</> },
+    ]} expandable={{ expandedRowRender: (host) => {
+      const sections = host.sections || {};
+      const ifaces = (report.interfaces || []).filter(row => row.host_id === host.id);
+      const routes = report.routes.filter(row => row.host_id === host.id);
+      const stale = sections.login?.status !== 'ok' || sections.network?.status !== 'ok';
+      const routeCounts = ['ipv4', 'ipv6'].map(family => {
+        const familyRoutes = routes.filter(row => row.ip_family === family);
+        const tables = Array.from(new Set(familyRoutes.map(row => row.table_name || 'unlabelled'))).sort();
+        return `${family}: ${tables.map(table => `${table}=${familyRoutes.filter(row => (row.table_name || 'unlabelled') === table).length}`).join(', ') || (stale ? '—' : '0')} · default=${stale && !familyRoutes.length ? '—' : familyRoutes.filter(row => row.destination === 'default').length}`;
+      });
+      return <Space direction="vertical" style={{ width: '100%' }}>
+        {['login', 'network', 'vpn', 'openwrt', 'keys'].map(section => <Text key={section}>
+          {section} · {fmt(sections[section]?.status)} · {sections[section]?.source || '—'} · {sections[section]?.attempted_at || '—'} · {zh ? '最後有效' : 'last valid'} {sections[section]?.good_at || '—'} ({sections[section]?.good_source || '—'})
+        </Text>)}
+        {stale && (ifaces.length > 0 || routes.length > 0) && <Alert type="warning" message={zh ? '下方是歷史觀測，新鮮度未確認。' : 'Historical observations. Freshness is unverified.'} />}
+        <Title level={5}>{zh ? '介面與位址' : 'Interfaces and addresses'}</Title>
+        <Table size="small" rowKey={row => `${row.interface_name}/${row.ip_cidr || '-'}`} dataSource={ifaces} columns={[
+          { title: zh ? '介面' : 'Interface', dataIndex: 'interface_name' },
+          { title: zh ? '類型' : 'Kind', dataIndex: 'interface_kind', render: fmt },
+          { title: 'Admin UP', dataIndex: 'admin_up', render: v => v == null ? fmt() : String(v) },
+          { title: 'Link', dataIndex: 'link_state', render: fmt },
+          { title: 'IP / CIDR', dataIndex: 'ip_cidr', render: v => v || '—' },
+          { title: 'MAC', dataIndex: 'mac_address', render: v => v || '—' },
+          { title: zh ? '位址來源／時間' : 'Address source / time', render: (_, row) => `${fmt(row.address_source)} · ${row.captured_at}` },
+        ]} />
+        <Title level={5}>{zh ? 'IPv4 / IPv6 路由（含各介面預設路由）' : 'IPv4 / IPv6 routes including scoped defaults'}</Title>
+        <Text type="secondary">{zh ? '按表分開計數（不是單指 main）。' : 'Counts by route table (not main-only).'} {routeCounts.join(' | ')}</Text>
+        <Table size="small" rowKey={(row, index) => `${row.ip_family}/${row.destination}/${row.interface_name}/${index}`} dataSource={routes} columns={[
+          { title: 'Family', dataIndex: 'ip_family' }, { title: 'Destination', dataIndex: 'destination' },
+          { title: 'Gateway', dataIndex: 'gateway_ip', render: v => v || '—' },
+          { title: 'Interface', dataIndex: 'interface_name', render: v => v || '—' },
+          { title: 'Scope', dataIndex: 'route_scope', render: v => v || '—' },
+          { title: 'Table', dataIndex: 'table_name', render: v => v || '—' },
+          { title: 'Metric', dataIndex: 'metric', render: v => v ?? '—' },
+          { title: 'Captured', dataIndex: 'captured_at' },
+        ]} />
+        {sections.openwrt && sections.openwrt.status !== 'not_applicable' && <>
+          <Title level={5}>{zh ? 'OpenWrt 觀測（同一設備可能有多筆）' : 'OpenWrt observations (not a unique device count)'}</Title>
+          <Table size="small" rowKey={(row, index) => `${row.source}/${row.ip_address}/${row.mac_address}/${index}`}
+            dataSource={(report.router_clients || []).filter(row => row.router_id === host.id)} columns={[
+              { title: 'Source', dataIndex: 'source' }, { title: 'IP', dataIndex: 'ip_address' },
+              { title: 'MAC', dataIndex: 'mac_address' }, { title: 'Interface', dataIndex: 'interface_name' },
+              { title: 'Captured', dataIndex: 'captured_at' },
+          ]} />
+        </>}
+      </Space>;
+    } }} />
+    <NetworkVpnView rows={report.vpns || []} />
+  </Space>;
+}
+
+function saveSshPreview(config: string) {
+  const file = URL.createObjectURL(new Blob([config], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = file;
+  link.download = 'netward-tenant-ssh-config.txt';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(file), 1000);
+}
+
+function ConfigView({ config, configVersion }: { config: string; configVersion: string }) {
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.toLowerCase().startsWith('zh');
+  const [baseline, setBaseline] = useState('');
+  const [diff, setDiff] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const loadBackups = async () => {
-    const res = await axios.get('/api/config/backups', { params: authParams() });
-    setBackups(res.data || { backups: [], remote_configs: [], current: null });
-  };
-
-  useEffect(() => {
-    loadBackups().catch(() => {});
-  }, []);
-
-  const backupNow = async () => {
+  const compare = async () => {
     setBusy(true);
     try {
-      await axios.post('/api/config/backup-now', null, { params: authParams() });
-      message.success(t('backup_created'));
-      loadBackups();
+      const res = await axios.post('/api/config/diff', { baseline, version: configVersion });
+      setDiff(res.data.diff || '');
     } catch (err: any) {
-      message.error(err?.response?.data?.error || t('backup_failed'));
-    } finally {
-      setBusy(false);
-    }
+      message.error(err?.response?.data?.error || 'Could not compare the preview.');
+    } finally { setBusy(false); }
   };
-
-  const applyGenerated = () => {
-    Modal.confirm({
-      title: t('replace_ssh_config'),
-      content: t('replace_ssh_config_desc'),
-      okText: t('replace'),
-      cancelText: t('cancel'),
-      onOk: async () => {
-        setBusy(true);
-        try {
-          await axios.post('/api/config/apply', null, { params: authParams() });
-          message.success(t('ssh_config_replaced'));
-          await loadBackups();
-        } catch (err: any) {
-          message.error(err?.response?.data?.error || t('replace_failed'));
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
-  };
-
-  const restoreBackup = (path: string) => {
-    Modal.confirm({
-      title: t('restore_backup'),
-      content: path,
-      okText: t('restore'),
-      cancelText: t('cancel'),
-      onOk: async () => {
-        setBusy(true);
-        try {
-          await axios.post('/api/config/restore', { path }, { params: authParams() });
-          message.success(t('backup_restored'));
-          await loadBackups();
-        } catch (err: any) {
-          message.error(err?.response?.data?.error || t('restore_failed'));
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
-  };
-
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+    <Space direction="vertical" style={{ width: '100%' }}>
       <Title level={2}>{t('ssh_config')}</Title>
-      <Card className="soft-card">
-        <Space wrap>
-          <Button loading={busy} onClick={backupNow}>{t('backup_now')}</Button>
-          <Button type="primary" loading={busy} onClick={applyGenerated}>{t('replace_ssh_config')}</Button>
-        </Space>
-      </Card>
-      <Tabs
-        items={[
-          { key: 'preview', label: t('generated'), children: <pre className="config-preview">{config || 'No config rendered.'}</pre> },
-          { key: 'diff', label: t('diff'), children: <pre className="config-preview">{diff || 'No diff available.'}</pre> },
-          {
-            key: 'backups',
-            label: t('ssh_config_backups'),
-            children: (
-              <Card className="soft-card table-card">
-                <Table
-                  size="small"
-                  rowKey="path"
-                  dataSource={backups.backups || []}
-                  columns={[
-                    { title: t('path'), dataIndex: 'path', ellipsis: true },
-                    { title: t('hosts'), dataIndex: 'host_count' },
-                    { title: t('issues'), dataIndex: 'issues', render: (issues?: any[]) => issues?.length || 0 },
-                    { title: t('suggested_action'), render: (_: unknown, row: any) => row.issues?.length ? t('review_before_restore') : t('safe_to_restore') },
-                    { title: '', render: (_: unknown, row: any) => <Button size="small" onClick={() => restoreBackup(row.path)}>{t('restore')}</Button> },
-                  ]}
-                  expandable={{
-                    expandedRowRender: (row) => <IssueList issues={row.issues || []} />,
-                  }}
-                />
-              </Card>
-            ),
-          },
-          {
-            key: 'remote',
-            label: t('remote_ssh_configs'),
-            children: (
-              <Card className="soft-card table-card">
-                <Table
-                  size="small"
-                  rowKey="id"
-                  dataSource={backups.remote_configs || []}
-                  columns={[
-                    { title: t('source'), dataIndex: 'source_label' },
-                    { title: t('host'), dataIndex: 'source_host', render: (v) => v || '-' },
-                    { title: t('path'), dataIndex: 'path' },
-                    { title: t('hosts'), dataIndex: 'host_count' },
-                    { title: t('issues'), dataIndex: 'issues', render: (issues?: any[]) => issues?.length || 0 },
-                    { title: t('suggested_action'), render: (_: unknown, row: any) => row.issues?.length ? t('review_imported_config') : t('no_action_needed') },
-                  ]}
-                  expandable={{
-                    expandedRowRender: (row) => <IssueList issues={row.issues || []} />,
-                  }}
-                />
-              </Card>
-            ),
-          },
-        ]}
-      />
+      <Alert type="info" message={zh ? '來源：租戶 SQLite 有效盤點。僅預覽及下載，不讀取或寫入服務帳號的 SSH 設定。' : 'Source: active tenant SQLite inventory. Preview and download only. The service account SSH config is not used.'} />
+      <Text type="secondary">SHA-256 {configVersion}</Text>
+      <Button type="primary" disabled={!config} onClick={() => saveSshPreview(config)}>{zh ? '下載預覽' : 'Download preview'}</Button>
+      <pre className="config-preview">{config}</pre>
+      <Text>{zh ? '貼上已排除敏感資料的使用者基線，或留空以比較新檔；基線不保存。' : 'Paste a baseline with sensitive material removed, or leave it empty to compare a new file. The baseline is not stored.'}</Text>
+      <Input.TextArea rows={5} value={baseline} onChange={(event) => { setBaseline(event.target.value); setDiff(null); }} />
+      <Button loading={busy} disabled={!configVersion} onClick={compare}>{t('diff')}</Button>
+      {diff !== null && <pre className="config-preview">{diff || (zh ? '無差異' : 'No changes')}</pre>}
     </Space>
   );
 }
@@ -1195,7 +1166,7 @@ function usePersistentSshProbeJob(
         if (res.data.status === 'finished') {
           stopPolling(true);
           if (announceFinished) {
-            message.success(`Probe complete: ${res.data.success} success, ${res.data.failed} failed.`);
+            message[res.data.failed || res.data.partial ? 'warning' : 'success'](`Probe: ${res.data.success} complete, ${res.data.partial} partial, ${res.data.failed} failed/unverified. See Networks for each result.`);
             window.location.reload();
           }
         }
@@ -1505,112 +1476,22 @@ function RouterTopologyObservationsView({ rows }: { rows: Array<Record<string, a
 }
 
 function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
-  const { t } = useTranslation();
-  const [visibility, setVisibility] = useState('enabled');
-  const [hostFilter, setHostFilter] = useState<string[]>([]);
-  const [modeFilter, setModeFilter] = useState<string[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string[]>([]);
-  const [protoFilter, setProtoFilter] = useState<string[]>([]);
-  const [search, setSearch] = useState('');
-
-  const filteredRows = rows.filter((row) => {
-    if (visibility === 'enabled' && !isOpenVpnEnabled(row)) return false;
-    if (visibility === 'disabled' && isOpenVpnEnabled(row)) return false;
-    if (hostFilter.length && !hostFilter.includes(row.host_alias || '')) return false;
-    if (modeFilter.length && !modeFilter.includes(row.mode || 'unknown')) return false;
-    if (statusFilter.length && !statusFilter.includes(row.status || 'unknown')) return false;
-    if (protoFilter.length && !protoFilter.includes(row.proto || 'unknown')) return false;
-    if (search.trim()) {
-      const needle = search.trim().toLowerCase();
-      const haystack = [
-        row.host_alias,
-        row.config_path,
-        row.remote,
-        row.tunnel_network,
-        row.dev,
-        ...(row.routes || []),
-      ].filter(Boolean).join(' ').toLowerCase();
-      if (!haystack.includes(needle)) return false;
-    }
-    return true;
-  });
-
-  const hostOptions = optionsWithCounts(rows, (row) => row.host_alias || '');
-  const modeOptions = optionsWithCounts(rows, (row) => row.mode || 'unknown');
-  const statusOptions = optionsWithCounts(rows, (row) => row.status || 'unknown');
-  const protoOptions = optionsWithCounts(rows, (row) => row.proto || 'unknown');
-  const groupedRows = groupOpenVpnRows(filteredRows);
-
-  return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-      <Card className="soft-card" title={t('filter_vpn')}>
-        <Space wrap>
-          <Select
-            value={visibility}
-            onChange={setVisibility}
-            options={[
-              { value: 'enabled', label: t('enabled_connections') },
-              { value: 'disabled', label: t('disabled_connections') },
-              { value: 'all', label: t('all_connections') },
-            ]}
-            style={{ width: 180 }}
-          />
-          <Select mode="multiple" placeholder={t('host_filter')} value={hostFilter} onChange={setHostFilter} options={hostOptions} style={{ minWidth: 220 }} />
-          <Select mode="multiple" placeholder={t('mode_filter')} value={modeFilter} onChange={setModeFilter} options={modeOptions} style={{ minWidth: 180 }} />
-          <Select mode="multiple" placeholder={t('status_filter')} value={statusFilter} onChange={setStatusFilter} options={statusOptions} style={{ minWidth: 180 }} />
-          <Select mode="multiple" placeholder={t('proto_filter')} value={protoFilter} onChange={setProtoFilter} options={protoOptions} style={{ minWidth: 180 }} />
-          <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('search_vpn')} style={{ width: 280 }} />
-        </Space>
-      </Card>
-      <Card title={t('openvpn_connections')} className="soft-card table-card">
-        <Table
-          size="small"
-          rowKey={(row) => row.group_key}
-          dataSource={groupedRows}
-          expandable={{
-            expandedRowRender: (group) => (
-              <Space direction="vertical" style={{ width: '100%' }}>
-                <Table
-                  size="small"
-                  pagination={false}
-                  rowKey={(row: any) => `${row.host_alias}-${row.config_path}`}
-                  dataSource={group.instances}
-                  columns={[
-                    { title: t('host'), dataIndex: 'host_alias' },
-                    { title: t('status'), dataIndex: 'status', render: (v) => <Tag color={v === 'running' ? 'green' : v === 'detected' ? 'blue' : 'default'}>{v || '-'}</Tag> },
-                    { title: t('enabled'), dataIndex: 'enabled', render: (v) => v || '-' },
-                    { title: t('config_path'), dataIndex: 'config_path', ellipsis: true },
-                    { title: t('proto'), dataIndex: 'proto', render: (v) => v || '-' },
-                    { title: t('remote'), dataIndex: 'remote', render: (v) => v || '-' },
-                    { title: t('routes'), dataIndex: 'routes', render: (items?: string[]) => (items || []).length ? (items || []).join(', ') : '-' },
-                  ]}
-                />
-                <pre className="config-preview compact-preview">{group.instances.map((row: any) => `# ${row.host_alias} ${row.config_path}\n${row.raw_config || '-'}`).join('\n\n')}</pre>
-              </Space>
-            ),
-          }}
-          columns={[
-            { title: t('vpn_service'), dataIndex: 'service_name', ellipsis: true },
-            { title: t('source_hosts'), dataIndex: 'hosts', render: (hosts: string[]) => <Space wrap size={4}>{hosts.slice(0, 4).map((host) => <Tag key={host}>{host}</Tag>)}{hosts.length > 4 && <Tag>{`+${hosts.length - 4}`}</Tag>}</Space> },
-            { title: t('mode'), dataIndex: 'mode', render: (v) => <Tag color={v === 'server' ? 'blue' : 'green'}>{v || '-'}</Tag> },
-            { title: t('status'), dataIndex: 'status', render: (v) => <Tag color={v === 'running' ? 'green' : v === 'detected' ? 'blue' : 'default'}>{v || '-'}</Tag> },
-            { title: t('enabled'), dataIndex: 'enabled', render: (v) => v || '-' },
-            { title: t('configs_count'), dataIndex: 'configs_count' },
-            { title: t('proto'), dataIndex: 'proto', render: (v) => v || '-' },
-            { title: t('interface'), dataIndex: 'dev', render: (v) => v || '-' },
-            { title: t('remote'), dataIndex: 'remote', render: (v) => v || '-' },
-            { title: t('port'), dataIndex: 'local_port', render: (v) => v || '-' },
-            { title: t('tunnel_network'), dataIndex: 'tunnel_network', render: (v) => v || '-' },
-            { title: t('routes'), dataIndex: 'routes', render: (items?: string[]) => (items || []).length ? (items || []).join(', ') : '-' },
-          ]}
-        />
-      </Card>
-      {!groupedRows.length && <Alert type="info" showIcon message={t('no_openvpn_data')} />}
-    </Space>
-  );
+  const { i18n } = useTranslation();
+  const zh = i18n.language.toLowerCase().startsWith('zh');
+  return <Card title={zh ? 'OpenVPN 設定與服務觀測' : 'OpenVPN configuration and service observations'} className="soft-card">
+    <Paragraph type="secondary">{zh ? 'active 只表示服務狀態，不能證明隧道、對端或路由已驗通。無列時請查看各主機 VPN 探針是否已完成。' : 'Active is a service state only. Tunnel, peer and routing are not verified. If no instances appear, inspect each host’s VPN probe outcome.'}</Paragraph>
+    <Table size="small" rowKey={row => `${row.host_id}/${row.config_path}`} dataSource={rows} columns={[
+      { title: zh ? '主機' : 'Host', dataIndex: 'host_alias' },
+      { title: zh ? '設定存在' : 'Configuration observed', dataIndex: 'config_path' },
+      { title: zh ? '服務狀態' : 'Service state', dataIndex: 'status', render: v => v || 'unknown' },
+      { title: 'Mode / Proto / Dev / Port', render: (_, row) => [row.mode,row.proto,row.dev,row.local_port].map(v => v || '—').join(' / ') },
+      { title: zh ? '隧道／對端／路由' : 'Tunnel / peer / routing', render: (_, row) => [row.tunnel_status,row.peer_status,row.route_status].map(v => v || 'unknown').join(' / ') },
+      { title: zh ? '擷取／UTC' : 'Captured / UTC', dataIndex: 'captured_at' },
+    ]} />
+  </Card>;
 }
 
-function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
+function SshHostsView({ rows, refresh }: { rows: Inventory['hosts']; refresh: () => Promise<void> }) {
   const { t } = useTranslation();
   const { user, authParams } = useAuth();
   const [selected, setSelected] = useState<React.Key[]>([]);
@@ -1620,11 +1501,10 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const [groupFilter, setGroupFilter] = useState<HostGroup | null>(null);
   const [archiveFilter, setArchiveFilter] = useState('active');
   const [keyword, setKeyword] = useState('');
-  const [mergeOpen, setMergeOpen] = useState(false);
+  const [hostAction, setHostAction] = useState<HostAction>();
   const [suggestionOpen, setSuggestionOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState<HostGroup | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [mergeValues, setMergeValues] = useState<Record<string, any>>({});
   const [newHost, setNewHost] = useState<Record<string, any>>({ ssh_port: 22, source_label: 'manual' });
   const { busy, setBusy, probeJob, pollProbe } = usePersistentSshProbeJob(user?.email, authParams);
   const [importJob, setImportJob] = useState<any | null>(null);
@@ -1639,9 +1519,13 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     loadGroups().catch(() => setGroups([]));
   }, [user?.email, rows.length]);
 
+  const hosts = useMemo(() => rows.map(inventoryHost), [rows]);
   const allTags = tagOptions(rows, t);
   const allSubnets = subnetOptions(rows);
-  const displayRows = useMemo(() => groupSshHostRows(rows), [rows]);
+  const displayRows = useMemo<Array<Record<string, any>>>(() => rows.map((row) => {
+    const profile = sshProfileForRow(row, row.aliases || []);
+    return { ...row, host_ids: [row.name], profiles: [profile], profile_users: profile.user ? [profile.user] : [], profile_ports: [String(profile.port)] };
+  }), [rows]);
   const selectedKeySet = useMemo(() => new Set(selected.map(String)), [selected]);
   const selectedRows = displayRows.filter((row) => (
     selectedKeySet.has(String(row.name)) ||
@@ -1651,14 +1535,13 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const groupHostIds = useMemo(() => new Set(groupFilter?.host_ids || []), [groupFilter]);
 
   const filtered = displayRows.filter((row) => {
-    const text = JSON.stringify(row).toLowerCase();
     const rowTags = (row.tags || []) as string[];
     const archived = rowTags.includes('archived');
     const rowSubnets = subnetKeys(row.host_name || primaryAlias(row));
     return (
       (!groupFilter || (row.host_ids || [row.name]).some((id: string) => groupHostIds.has(id))) &&
       (archiveFilter === 'all' || (archiveFilter === 'archived' ? archived : !archived)) &&
-      (!keyword || text.includes(keyword.toLowerCase())) &&
+      matchesHost(inventoryHost(row), keyword) &&
       (!tagFilter.length || tagFilter.every((tag) => rowTags.includes(tag))) &&
       (!subnetFilter.length || subnetFilter.some((subnet) => rowSubnets.includes(subnet)))
     );
@@ -1687,73 +1570,19 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     setSuggestionOpen(true);
   };
 
-  const approveSuggestionMerge = async () => {
-    if (!activeSuggestion || suggestionHostIds.length < 2) return;
-    const first = suggestionRows[0];
-    setBusy(true);
-    try {
-      await axios.post('/api/ssh-hosts/merge', {
-        ids: suggestionHostIds,
-        merged: {
-          alias: primaryAlias(first),
-          host_name: emptyToNull(first?.host_name),
-        },
-      }, { params: authParams() });
-      message.success(t('hosts_merged'));
-      setSuggestionOpen(false);
-      window.location.reload();
-    } catch (err: any) {
-      message.error(err?.response?.data?.error || t('merge_failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const startMerge = () => {
-    if (selectedHostIds.length < 2) {
-      message.warning('Select at least two hosts to merge.');
-      return;
-    }
-    const first = selectedRows[0];
-    setMergeValues({
-      alias: primaryAlias(first),
-      host_name: first.host_name || '',
-      ssh_user: first.users?.[0]?.user || '',
-      ssh_port: first.port || 22,
-      identity_file: first.identity || '',
-      proxy_jump: first.proxy_jump || '',
-    });
-    setMergeOpen(true);
+    setHostAction({ kind: 'merge', ids: selectedHostIds });
   };
 
-  const merge = async () => {
-    setBusy(true);
-    try {
-      await axios.post('/api/ssh-hosts/merge', {
-        ids: selectedHostIds,
-        merged: {
-          alias: mergeValues.alias,
-          host_name: emptyToNull(mergeValues.host_name),
-          ssh_user: emptyToNull(mergeValues.ssh_user),
-          ssh_port: Number(mergeValues.ssh_port || 22),
-          identity_file: emptyToNull(mergeValues.identity_file),
-          proxy_jump: emptyToNull(mergeValues.proxy_jump),
-        },
-      }, { params: authParams() });
-      message.success(t('hosts_merged'));
-      setMergeOpen(false);
-      window.location.reload();
-    } catch (err: any) {
-      message.error(err?.response?.data?.error || t('merge_failed'));
-    } finally {
-      setBusy(false);
-    }
+  const approveSuggestionMerge = () => {
+    setSuggestionOpen(false);
+    setHostAction({ kind: 'merge', ids: suggestionHostIds });
   };
 
   const probe = async () => {
     setBusy(true);
     try {
-      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedHostIds.length ? selectedHostIds : undefined }, { params: authParams() });
+      const res = await axios.post('/api/ssh-hosts/probe', { ids: selectedHostIds }, { params: authParams() });
       pollProbe(res.data.job_id);
     } catch (err: any) {
       message.error(err?.response?.data?.error || 'Probe failed.');
@@ -1786,7 +1615,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const importReachable = async () => {
     setBusy(true);
     try {
-      const res = await axios.post('/api/ssh-hosts/import-reachable', { ids: selectedHostIds.length ? selectedHostIds : undefined }, { params: authParams() });
+      const res = await axios.post('/api/ssh-hosts/import-reachable', { ids: selectedHostIds }, { params: authParams() });
       pollImport(res.data.job_id);
     } catch (err: any) {
       message.error(err?.response?.data?.error || 'Nested import failed.');
@@ -1794,22 +1623,6 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     }
   };
 
-  const archiveSelected = async (archived: boolean) => {
-    if (!selectedHostIds.length) {
-      message.warning(t('select_hosts_first'));
-      return;
-    }
-    setBusy(true);
-    try {
-      await axios.post('/api/ssh-hosts/archive', { ids: selectedHostIds, archived }, { params: authParams() });
-      message.success(archived ? t('hosts_archived') : t('hosts_unarchived'));
-      window.location.reload();
-    } catch (err: any) {
-      message.error(err?.response?.data?.error || t('archive_failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const pollImport = (jobId: string) => {
     const timer = window.setInterval(async () => {
@@ -1819,7 +1632,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
         if (res.data.status === 'finished') {
           window.clearInterval(timer);
           setBusy(false);
-          message.success(`Import complete: ${res.data.imported} host entries.`);
+          message[res.data.failed ? 'warning' : 'success'](`Import committed ${res.data.imported} entries; ${res.data.missing} missing, ${res.data.failed} failed or not authorized.`);
           window.location.reload();
         }
       } catch {
@@ -1847,11 +1660,11 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           <Select mode="multiple" placeholder={t('tags')} value={tagFilter} onChange={setTagFilter} options={allTags} style={{ minWidth: 240 }} />
           <Select mode="multiple" placeholder={t('subnets')} value={subnetFilter} onChange={setSubnetFilter} options={allSubnets} style={{ minWidth: 260 }} />
           <Button onClick={() => setCreateOpen(true)}>{t('add_host')}</Button>
-          <Button onClick={startMerge} disabled={selectedHostIds.length < 2}>{t('merge')}</Button>
-          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(true)}>{t('archive')}</Button>
-          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(false)}>{t('unarchive')}</Button>
-          <Button loading={busy} onClick={probe}>{t('probe_login')}</Button>
-          <Button loading={busy} onClick={importReachable}>{t('import_from_reachable')}</Button>
+          <Button onClick={startMerge} disabled={selectedHostIds.length < 2 || selectedHostIds.length > 100 || selectedRows.some((row) => inventoryHost(row).archived)}>{t('merge')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => setHostAction({ kind: 'archive', ids: selectedHostIds })}>{t('archive')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => setHostAction({ kind: 'restore', ids: selectedHostIds })}>{t('unarchive')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length || selectedHostIds.length > 100} onClick={probe}>{t('probe_login')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length || selectedHostIds.length > 100} onClick={importReachable}>{t('import_from_reachable')}</Button>
         </Space>
       </Card>
       {!!groups.length && (
@@ -1870,10 +1683,10 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
         <Card className="soft-card">
           <Progress
             percent={probeJob.total ? Math.round((probeJob.completed / probeJob.total) * 100) : 0}
-            status={probeJob.status === 'finished' ? 'success' : 'active'}
+            status={probeJob.status === 'finished' ? (probeJob.failed || probeJob.partial ? 'exception' : 'success') : 'active'}
           />
           <Text type="secondary">
-            Total {probeJob.total}, probed {probeJob.completed}, success {probeJob.success}, failed {probeJob.failed}
+            Total {probeJob.total}, probed {probeJob.completed}, complete {probeJob.success}, partial {probeJob.partial}, failed/unverified {probeJob.failed}
           </Text>
         </Card>
       )}
@@ -1881,7 +1694,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
         <Card className="soft-card">
           <Progress
             percent={importJob.total ? Math.round((importJob.completed / importJob.total) * 100) : 0}
-            status={importJob.status === 'finished' ? 'success' : 'active'}
+            status={importJob.status === 'finished' ? (importJob.failed ? 'exception' : 'success') : 'active'}
           />
           <Text type="secondary">
             Total {importJob.total}, checked {importJob.completed}, imported {importJob.imported}, failed {importJob.failed}
@@ -1898,13 +1711,15 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           columns={[
             { title: t('hostname'), render: (_: unknown, row: any) => primaryAlias(row) },
             { title: t('host'), dataIndex: 'host_name', render: (v, row) => v || primaryAlias(row) },
-            { title: t('subnet'), render: (_: unknown, row: any) => subnetKeys(row.host_name || primaryAlias(row))[0] },
+            { title: t('source'), render: (_: unknown, row: any) => row.profiles?.[0]?.source || '-' },
             { title: t('user'), render: (_: unknown, row: any) => <AliasTagList aliases={row.profile_users} /> },
             { title: t('port'), render: (_: unknown, row: any) => <AliasTagList aliases={row.profile_ports} /> },
             { title: t('configs_count'), render: (_: unknown, row: any) => row.profiles?.length || 1 },
             { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
             { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
             { title: t('notes'), dataIndex: 'notes', ellipsis: true },
+            { title: '操作', render: (_, row) => <Button size="small" disabled={inventoryHost(row).archived}
+              onClick={() => setHostAction({ kind: 'edit', ids: [row.name] })}>編輯</Button> },
           ]}
           expandable={{
             expandedRowRender: (row) => (
@@ -1928,19 +1743,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           }}
         />
       </Card>
-      <Modal title="Merge SSH Hosts" open={mergeOpen} onCancel={() => setMergeOpen(false)} onOk={merge} confirmLoading={busy}>
-        <Space direction="vertical" style={{ width: '100%' }}>
-          {['alias', 'host_name', 'ssh_user', 'ssh_port', 'identity_file', 'proxy_jump'].map((field) => (
-            <Input
-              key={field}
-              addonBefore={field}
-              value={mergeValues[field]}
-              onChange={(event) => setMergeValues((prev) => ({ ...prev, [field]: event.target.value }))}
-            />
-          ))}
-          <Text type="secondary">Conflicting values can be replaced here before the selected rows are merged.</Text>
-        </Space>
-      </Modal>
+      <WebHostActions rows={hosts} action={hostAction} close={() => setHostAction(undefined)} refresh={refresh} />
       <Modal
         title={t('merge_suggestion_review')}
         open={suggestionOpen}
@@ -2056,17 +1859,17 @@ function RoutersView({ rows }: { rows: Array<Record<string, any>> }) {
           />
           <Select mode="multiple" placeholder={t('tags')} value={tagFilter} onChange={setTagFilter} options={allTags} style={{ minWidth: 240 }} />
           <Select mode="multiple" placeholder={t('subnets')} value={subnetFilter} onChange={setSubnetFilter} options={allSubnets} style={{ minWidth: 260 }} />
-          <Button loading={busy} disabled={!selectedHostIds.length} onClick={probe}>{t('probe_login')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length || selectedHostIds.length > 100} onClick={probe}>{t('probe_login')}</Button>
         </Space>
       </Card>
       {probeJob && (
         <Card className="soft-card">
           <Progress
             percent={probeJob.total ? Math.round((probeJob.completed / probeJob.total) * 100) : 0}
-            status={probeJob.status === 'finished' ? 'success' : 'active'}
+            status={probeJob.status === 'finished' ? (probeJob.failed || probeJob.partial ? 'exception' : 'success') : 'active'}
           />
           <Text type="secondary">
-            Total {probeJob.total}, probed {probeJob.completed}, success {probeJob.success}, failed {probeJob.failed}
+            Total {probeJob.total}, probed {probeJob.completed}, complete {probeJob.success}, partial {probeJob.partial}, failed/unverified {probeJob.failed}
           </Text>
         </Card>
       )}
@@ -2179,7 +1982,6 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
   const [actions, setActions] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [replaceBusy, setReplaceBusy] = useState(false);
   const issueGroups = useMemo(() => {
     const grouped = new Map<string, { code: string; severity: string; items: Array<{ issue: ValidationIssue; index: number }> }>();
     issues.forEach((issue, index) => {
@@ -2197,10 +1999,7 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
   }, [issues]);
 
   const runSelectedIssueAction = async (selected?: string) => {
-    if (selected === 'backup_config') {
-      await axios.post('/api/config/backup-now', null, { params: authParams() });
-      message.success(t('backup_created'));
-    } else if (selected === 'open_settings') {
+    if (selected === 'open_settings') {
       window.history.pushState({}, '', '/settings');
       window.location.reload();
     } else if (selected === 'open_inventory') {
@@ -2234,26 +2033,6 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
     } finally {
       setPreviewLoading(false);
     }
-  };
-
-  const applyPreview = () => {
-    Modal.confirm({
-      title: t('replace_ssh_config'),
-      content: t('replace_preview_config_desc'),
-      okText: t('replace'),
-      cancelText: t('cancel'),
-      onOk: async () => {
-        setReplaceBusy(true);
-        try {
-          await axios.post('/api/config/apply', null, { params: authParams() });
-          message.success(t('ssh_config_replaced'));
-        } catch (err: any) {
-          message.error(err?.response?.data?.error || t('replace_failed'));
-        } finally {
-          setReplaceBusy(false);
-        }
-      },
-    });
   };
 
   return (
@@ -2327,7 +2106,7 @@ function ValidationView({ issues }: { issues: ValidationIssue[] }) {
           <Text type="secondary">{t('validation_config_preview_desc')}</Text>
           <Space wrap>
             <Button loading={previewLoading} onClick={loadPreview}>{t('preview_ssh_config')}</Button>
-            <Button type="primary" loading={replaceBusy} disabled={!preview.trim()} onClick={applyPreview}>{t('replace_with_preview')}</Button>
+            <Button type="primary" disabled={!preview.trim()} onClick={() => saveSshPreview(preview)}>Download preview</Button>
           </Space>
           <pre className="config-preview compact-preview">{preview || t('preview_ssh_config_empty')}</pre>
         </Space>
@@ -2342,7 +2121,7 @@ function SettingsView({
   email,
   isAdmin,
   config,
-  diff,
+  configVersion,
   inventory,
   networkReport,
 }: {
@@ -2351,7 +2130,7 @@ function SettingsView({
   email: string;
   isAdmin: boolean;
   config: string;
-  diff: string;
+  configVersion: string;
   inventory: Inventory;
   networkReport: NetworkReport;
 }) {
@@ -2365,8 +2144,8 @@ function SettingsView({
 
   const loadUserSecurity = async () => {
     const [keysRes, authzRes] = await Promise.all([
-      axios.get('/api/ssh-keys', { params: { email } }),
-      axios.get('/api/authorized-keys', { params: { email } }),
+      axios.get('/api/ssh-keys', { params: {} }),
+      axios.get('/api/authorized-keys', { params: {} }),
     ]);
     setKeys(keysRes.data.keys || []);
     setAuthz(authzRes.data.authorized_keys || []);
@@ -2379,7 +2158,7 @@ function SettingsView({
   const runBackup = async () => {
     setRunning(true);
     try {
-      await axios.post('/api/backup/run', null, { params: { email } });
+      await axios.post('/api/backup/run', null, { params: {} });
       message.success('Backup completed.');
       onRunBackup();
     } catch (err: any) {
@@ -2391,7 +2170,7 @@ function SettingsView({
   const runImport = async () => {
     setImporting(true);
     try {
-      const res = await axios.post('/api/ssh/import', null, { params: { email } });
+      const res = await axios.post('/api/ssh/import', null, { params: {} });
       message.success(`Imported ${res.data.hosts_imported} host entries and ${res.data.keys_imported} keys.`);
       onRunBackup();
     } catch (err: any) {
@@ -2401,7 +2180,7 @@ function SettingsView({
     }
   };
   const saveSetting = async (key: string, value: string) => {
-    await axios.put('/api/settings', { key, value }, { params: { email } });
+    await axios.put('/api/settings', { key, value }, { params: {} });
     message.success('Setting updated.');
     onRunBackup();
   };
@@ -2410,13 +2189,13 @@ function SettingsView({
       name: keyForm.name,
       private_key_path: emptyToNull(keyForm.private_key_path),
       public_key: keyForm.public_key,
-    }, { params: { email } });
+    }, { params: {} });
     message.success('SSH key saved.');
     setKeyForm({ name: '', private_key_path: '', public_key: '' });
     loadUserSecurity();
   };
   const generateKey = async () => {
-    await axios.post('/api/ssh-keys/generate', { name: keyForm.name || 'netward_ed25519', key_type: 'ed25519' }, { params: { email } });
+    await axios.post('/api/ssh-keys/generate', { name: keyForm.name || 'netward_ed25519', key_type: 'ed25519' }, { params: {} });
     message.success('SSH key generated.');
     loadUserSecurity();
   };
@@ -2530,7 +2309,7 @@ function SettingsView({
           {
             key: 'ssh',
             label: t('ssh_config'),
-            children: <ConfigView config={config} diff={diff} />,
+            children: <ConfigView config={config} configVersion={configVersion} />,
           },
           {
             key: 'vpn',
@@ -2634,8 +2413,6 @@ function groupSshHostRows(rows: Array<Record<string, any>>) {
 }
 
 function primaryAlias(row: any) {
-  const probedHostname = probedHostnameForRow(row);
-  if (probedHostname) return probedHostname;
   return row.aliases?.[0] || row.name || '-';
 }
 
@@ -2969,7 +2746,6 @@ function issueActionOptions(code: string, t: (key: string, options?: any) => str
   if (code === 'missing_identity' || code === 'missing_trust_identity') {
     return [
       { value: 'open_settings', label: t('action_open_settings') },
-      { value: 'backup_config', label: t('action_backup_config') },
       { value: 'mark_reviewed', label: t('action_mark_reviewed') },
     ];
   }
@@ -2983,7 +2759,6 @@ function issueActionOptions(code: string, t: (key: string, options?: any) => str
   if (code === 'unsafe_host_key_checking') {
     return [
       { value: 'open_config', label: t('action_open_config') },
-      { value: 'backup_config', label: t('action_backup_config') },
       { value: 'mark_reviewed', label: t('action_mark_reviewed') },
     ];
   }
