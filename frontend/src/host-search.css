@@ -1,0 +1,109 @@
+.host-search-trigger.ant-btn {
+  background: #f2f6fb;
+  border-color: #d9e3f1;
+  color: #234468;
+  flex-shrink: 0;
+}
+.host-search-trigger kbd {
+  color: #456483;
+  border: 1px solid #cdd9e7;
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.host-search-modal .ant-modal-title {
+  font-size: 19px;
+}
+.host-search-toolbar,
+.host-search-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 12px;
+  color: #52637a;
+}
+.host-search-toolbar > div,
+.host-search-footer > div {
+  display: flex;
+  gap: 6px;
+}
+.host-search-results {
+  margin-top: 12px;
+  max-height: min(42vh, 420px);
+  min-height: 110px;
+  overflow: auto;
+  border: 1px solid #dbe4ef;
+  border-radius: 8px;
+}
+.host-search-result {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) minmax(0, auto);
+  gap: 6px;
+  align-items: center;
+  cursor: pointer;
+  min-height: 56px;
+  padding: 5px 12px 5px 4px;
+  border-bottom: 1px solid #edf1f6;
+}
+.host-search-result:last-child {
+  border-bottom: 0;
+}
+.host-search-result.current {
+  background: #e9f3ff;
+  box-shadow: inset 3px 0 #0071e3;
+}
+.host-search-result:hover {
+  background: #f2f7fd;
+}
+.host-search-check {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  min-height: 32px;
+  color: #005abb;
+  position: relative;
+}
+.host-search-check::before {
+  content: "";
+  position: absolute;
+  height: 18px;
+  width: 18px;
+  border: 1px solid #7d94af;
+  border-radius: 4px;
+}
+.host-search-host,
+.host-search-result code {
+  overflow-wrap: anywhere;
+}
+.host-search-result code {
+  color: #274966;
+  text-align: right;
+}
+.host-search-host small {
+  display: block;
+  color: #52637a;
+}
+.host-search-keys {
+  color: #52637a;
+  font-size: 12px;
+}
+.host-search-empty {
+  padding: 14px;
+  color: #52637a;
+}
+.desktop-host-search {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #f5f5f7;
+  padding: 8px 0;
+  width: 100%;
+}
+.host-action-selection {
+  max-height: 165px;
+  overflow: auto;
+  padding-inline-start: 22px;
+  overflow-wrap: anywhere;
+}

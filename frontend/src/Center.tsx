@@ -1,4 +1,6 @@
 import Merge from "./Merge";
+import HostSearch, { matchesHost, restoreHostSearchFocus, type HostAction, type SearchHost } from "./HostSearch";
+import { ArchiveHostsDialog } from "./HostActions";
 import Devices from "./Devices";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -48,6 +50,8 @@ export default function Center({ demo }: { demo: boolean }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("active");
   const [beforeMerge, undo] = useState<Entry[]>();
+  const [generation, setGeneration] = useState(0);
+  const [hostAction, setHostAction] = useState<HostAction>();
   const [editor, edit] = useState<{ i: number; e: Entry }>();
   const [source, label] = useState("laptop");
   const [raw, paste] = useState("");
@@ -65,6 +69,8 @@ export default function Center({ demo }: { demo: boolean }) {
       : (await axios.get<State>(api)).data;
     setState(data);
     setRows(data.entries);
+    setGeneration((value) => value + 1);
+    undo(undefined);
     setDirty(!!data.seeded);
   };
   useEffect(() => {
@@ -89,6 +95,7 @@ export default function Center({ demo }: { demo: boolean }) {
   }, [dirty]);
   function change(next: Entry[]) {
     setRows(next);
+    undo(undefined);
     setDirty(true);
     show(undefined);
   }
@@ -165,19 +172,46 @@ export default function Center({ demo }: { demo: boolean }) {
             : "未驗證",
     };
   });
+  const hosts: SearchHost[] = list.map(({ e, i, issue, health }) => ({
+    id: `${generation}:${i}`,
+    aliases: [e.alias],
+    host: e.host,
+    port: e.port,
+    users: e.user ? [e.user] : [],
+    tags: [...(e.tags || []), health, ...(issue ? [issue] : [])],
+    source: e.source + (e.line ? " L" + e.line : ""),
+    archived: e.archived,
+  }));
+  const indicesFor = (ids: string[]) => new Set(hosts.flatMap((host, i) => ids.includes(host.id) ? [i] : []));
+  function applyArchive() {
+    if (!hostAction || busy) return;
+    const indices = indicesFor(hostAction.ids);
+    if (!indices.size || indices.size !== hostAction.ids.length) return;
+    change(rows.map((entry, i) => indices.has(i) ? { ...entry, archived: hostAction.kind === "archive" } : entry));
+    setHostAction(undefined);
+  }
   const visible = list.filter(
-    ({ e, issue, health }) =>
+    ({ e, i, issue, health }) =>
       (filter === "archive" ? e.archived : !e.archived) &&
       (filter !== "issues" || issue) &&
       (filter !== "review" || ["近期失敗", "逾 90 天"].includes(health)) &&
-      [e.alias, e.source, endpoint(e), e.line]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.toLowerCase()),
+      (matchesHost(hosts[i], query) || endpoint(e).toLowerCase().includes(query.toLowerCase())),
   );
+  const localSearch = window.netward && <div className="desktop-host-search">
+    <HostSearch rows={hosts} scope="本機 SSH 草稿" ready={!!state && !busy} actionOpen={!!editor || !!hostAction}
+      onAction={(action) => {
+        if (busy || !state) return;
+        if (action.kind !== "edit") setHostAction(action);
+        else {
+          const [i] = indicesFor(action.ids);
+          if (i !== undefined) edit({ i, e: rows[i] });
+        }
+      }} />
+  </div>;
   if (!state)
-    return <Button onClick={() => load().catch(failure)}>載入 SSH 中心</Button>;
-  return (
+    return <>{localSearch}<Button onClick={() => load().catch(failure)}>載入 SSH 中心</Button></>;
+  return <>
+    {localSearch}
     <Space orientation="vertical" size={18} style={{ width: "100%" }}>
       <div>
         <Typography.Title level={2}>SSH 中心</Typography.Title>
@@ -294,11 +328,15 @@ export default function Center({ demo }: { demo: boolean }) {
           <Merge
             rows={rows}
             disabled={busy}
+            selection={hostAction?.kind === "merge" ? indicesFor(hostAction.ids) : undefined}
+            onSelectionClose={() => setHostAction(undefined)}
             apply={(next) => {
-              undo(rows);
               change(next);
-              setFilter("active");
-              setQuery("");
+              undo(rows);
+              if (hostAction?.kind !== "merge") {
+                setFilter("active");
+                setQuery("");
+              }
             }}
           />
           {beforeMerge && (
@@ -389,13 +427,8 @@ export default function Center({ demo }: { demo: boolean }) {
                 <Space>
                   <Button onClick={() => edit(r)}>編輯</Button>
                   <Button
-                    onClick={() =>
-                      change(
-                        rows.map((e, i) =>
-                          i === r.i ? { ...e, archived: !e.archived } : e,
-                        ),
-                      )
-                    }
+                    disabled={busy}
+                    onClick={() => setHostAction({ kind: r.e.archived ? "restore" : "archive", ids: [hosts[r.i].id] })}
                   >
                     {r.e.archived ? "解封" : "封存"}
                   </Button>
@@ -434,12 +467,14 @@ export default function Center({ demo }: { demo: boolean }) {
                 try {
                   if (window.netward) {
                     change((await window.netward.read(h.revision)).entries);
+                    setGeneration((value) => value + 1);
                     return;
                   }
                   const { data } = await axios.get(api, {
                     params: { revision: h.revision },
                   });
                   change(data.entries);
+                  setGeneration((value) => value + 1);
                 } catch (e) {
                   failure(e);
                 }
@@ -527,8 +562,11 @@ export default function Center({ demo }: { demo: boolean }) {
           </Button>
         </Space>
       </Modal>
+      <ArchiveHostsDialog action={hostAction} rows={hosts.filter((host) => hostAction?.ids.includes(host.id))}
+        close={() => setHostAction(undefined)} apply={applyArchive} busy={busy} />
       <Modal
         title="編輯 SSH 主機"
+        afterClose={restoreHostSearchFocus}
         open={!!editor}
         onCancel={() => edit(undefined)}
         okText="保留修改"
@@ -584,6 +622,10 @@ export default function Center({ demo }: { demo: boolean }) {
               />
             </label>
           ))}
+        {window.netward && editor && <label>標籤
+          <Select mode="tags" value={editor.e.tags || []} style={{ width: "100%" }}
+            onChange={(tags: string[]) => edit({ ...editor, e: { ...editor.e, tags } })} />
+        </label>}
         <p>
           選填備援時，主路徑與備援需為同一設備的兩個
           IP，使用相同埠，不支援跳板。請先為別名核對主機金鑰。主路徑 TCP
@@ -638,5 +680,5 @@ export default function Center({ demo }: { demo: boolean }) {
         </p>
       </Modal>
     </Space>
-  );
+  </>;
 }

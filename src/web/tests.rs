@@ -1254,3 +1254,194 @@ async fn managed_ai_web_desktop_rotation_and_revocation() {
     );
     task.abort();
 }
+
+async fn seed_host_search(state: &AppState, app: &Router) -> (String, Vec<String>) {
+    let cookie = sign_in(state, app, OWNER).await;
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../scripts/host-search-fixtures.json")).unwrap();
+    for (i, row) in fixtures.iter().take(3).enumerate() {
+        let result = call(
+            app,
+            Method::POST,
+            "/api/ssh-hosts",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "alias":row["alias"], "host_name":row["host"], "ssh_user":row["user"],
+                "ssh_port":row["port"], "source_label":if i == 1 { "fixture-v6" } else { "fixture" },
+            })),
+        )
+        .await;
+        assert_eq!(result.0, StatusCode::OK, "{}", result.2);
+        sqlx::query("UPDATE ssh_host_entries SET tags_json=? WHERE owner_email=? AND host_name=?")
+            .bind(row["tags"].to_string())
+            .bind(OWNER)
+            .bind(row["host"].as_str())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+    let ids = sqlx::query_scalar("SELECT id FROM ssh_host_entries ORDER BY rowid")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    (cookie, ids)
+}
+
+#[tokio::test]
+async fn host_search_edit_and_archive_keep_scope_history_and_atomicity() {
+    let state = test_state().await;
+    let app = app_router(state.clone());
+    let (cookie, ids) = seed_host_search(&state, &app).await;
+    let other = sign_in(&state, &app, SECOND).await;
+    let entry = format!("/api/ssh-hosts/entry?id={}", ids[0]);
+    for (session, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(other.as_str()), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            call(&app, Method::GET, &entry, session, None).await.0,
+            expected
+        );
+    }
+    let prev: serde_json::Value =
+        serde_json::from_str(&call(&app, Method::GET, &entry, Some(&cookie), None).await.2)
+            .unwrap();
+    let mut edited = prev.clone();
+    edited["ssh_port"] = 2022.into();
+    let edit = serde_json::json!({"previous": prev, "edited": edited});
+    for (session, expected) in [
+        (Some(other.as_str()), StatusCode::CONFLICT),
+        (Some(cookie.as_str()), StatusCode::OK),
+        (Some(cookie.as_str()), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            call(&app, Method::PUT, &entry, session, Some(edit.clone()))
+                .await
+                .0,
+            expected
+        );
+    }
+    let old: (Option<String>, i64) =
+        sqlx::query_as("SELECT archived_at,ssh_port FROM ssh_host_entries WHERE id=?")
+            .bind(&ids[0])
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(old.0.is_some());
+    assert_eq!(old.1, 22);
+    let current: (String, i64, String) = sqlx::query_as("SELECT id,ssh_port,tags_json FROM ssh_host_entries WHERE host_name='192.0.2.10' AND archived_at IS NULL")
+        .fetch_one(&state.pool).await.unwrap();
+    assert_ne!(current.0, ids[0]);
+    assert_eq!((current.1, current.2.as_str()), (2022, "[\"studio\"]"));
+    let archive = "/api/ssh-hosts/archive";
+    let invalid = serde_json::json!({"ids":[ids[1], "zz-missing"], "archived":true});
+    assert_eq!(
+        call(&app, Method::POST, archive, Some(&cookie), Some(invalid))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        load_host_rows(&state.pool, OWNER, None)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let restore = serde_json::json!({"ids":[ids[0]], "archived":false});
+    assert_eq!(
+        call(&app, Method::POST, archive, Some(&cookie), Some(restore))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        load_host_rows(&state.pool, OWNER, None)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires built frontend and Chrome with Playwright, or preview mode"]
+async fn host_search_browser() {
+    let preview = std::env::var("NETWARD_HOST_SEARCH_PREVIEW").as_deref() == Ok("1");
+    let port = if preview {
+        std::env::var("NETWARD_HOST_SEARCH_PREVIEW_PORT")
+            .ok()
+            .map(|port| port.parse::<u16>().expect("valid preview port"))
+            .unwrap_or(4197)
+    } else {
+        0
+    };
+    let listener = tokio::net::TcpListener::bind(([127, 0, 0, 1], port))
+    .await
+    .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut state = test_state().await;
+    seed_host_search(&state, &app_router(state.clone())).await;
+    state.config.public_url = origin.clone();
+    let fixture_pool = state.pool.clone();
+    let app = app_router(state.clone())
+        .route(
+            "/__host-search-demo",
+            get(move || async move {
+                let token = uuid::Uuid::new_v4().to_string();
+                db::issue_magic_token(&fixture_pool, OWNER, &token)
+                    .await
+                    .unwrap();
+                axum::response::Redirect::temporary(&format!("/login#token={token}"))
+            }),
+        )
+        .layer(middleware::from_fn(
+            |request: Request<Body>, next: middleware::Next| async move {
+                let path = request.uri().path();
+                let method = request.method();
+                let allowed = match *method {
+                    Method::GET => matches!(
+                        path,
+                        "/api/about"
+                            | "/api/auth/options"
+                            | "/api/me"
+                            | "/api/summary"
+                            | "/api/inventory"
+                            | "/api/networks"
+                            | "/api/config/preview"
+                            | "/api/problem-reports"
+                            | "/api/ssh-hosts/entry"
+                            | "/api/ssh-hosts/groups"
+                            | "/api/center"
+                            | "/api/authorized-keys"
+                    ),
+                    Method::POST => matches!(
+                        path,
+                        "/api/auth/verify"
+                            | "/api/auth/logout"
+                            | "/api/ssh-hosts/merge"
+                            | "/api/ssh-hosts/archive"
+                    ),
+                    Method::PUT => path == "/api/ssh-hosts/entry",
+                    _ => false,
+                };
+                if path.starts_with("/api/") && !allowed {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                next.run(request).await
+            },
+        ));
+    if preview {
+        println!("Synthetic preview: {origin}/__host-search-demo");
+        axum::serve(listener, app).await.unwrap();
+        return;
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let status = Command::new("node")
+        .args(["scripts/host-search-browser.cjs", "web", &origin])
+        .status()
+        .await
+        .unwrap();
+    server.abort();
+    assert!(status.success());
+}

@@ -1,4 +1,6 @@
 import Center from './Center';
+import HostSearch, { matchesHost, type HostAction } from './HostSearch';
+import { inventoryHost, WebHostActions } from './HostActions';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -394,6 +396,8 @@ const App: React.FC = () => {
             style={{ flex: 1, minWidth: 0, borderBottom: 0, background: 'transparent' }}
             items={menuItems}
           />
+          {user && <GlobalWebHostSearch key={user.id} rows={hasCurrentData ? inventory.hosts : []}
+            ready={hasCurrentData && detailsReady} refresh={load} />}
           {user && (
             <Space>
               <Tag color={user.role === 'admin' ? 'blue' : 'green'}>{user.role}</Tag>
@@ -470,7 +474,7 @@ const App: React.FC = () => {
           )}
           {active === 'assistant' && <AssistantPage />}
           {active === 'center' && user && <Center key={user.email} demo={location.hostname==='127.0.0.1' && user.email==='demo@netward.invalid'} />}
-          {active === 'inventory' && user && hasCurrentData && <InventoryView inventory={inventory} />}
+          {active === 'inventory' && user && hasCurrentData && <InventoryView inventory={inventory} refresh={load} />}
           {active === 'networks' && user && hasCurrentData && <NetworksPage report={networkReport} />}
           {active === 'validation' && user && hasCurrentData && <ValidationView issues={issues} />}
           {active === 'settings' && user && hasCurrentData && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} configVersion={configVersion} inventory={inventory} networkReport={networkReport} />}
@@ -953,14 +957,25 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
   });
 }
 
-function InventoryView({ inventory }: { inventory: Inventory }) {
+function GlobalWebHostSearch({ rows, ready, refresh }: {
+  rows: Inventory['hosts']; ready: boolean; refresh: () => Promise<void>;
+}) {
+  const [action, setAction] = useState<HostAction>();
+  const hosts = useMemo(() => rows.map(inventoryHost), [rows]);
+  return <>
+    <HostSearch rows={hosts} ready={ready} scope="帳號資產清單" onAction={setAction} actionOpen={!!action} />
+    <WebHostActions rows={hosts} action={action} close={() => setAction(undefined)} refresh={refresh} />
+  </>;
+}
+
+function InventoryView({ inventory, refresh }: { inventory: Inventory; refresh: () => Promise<void> }) {
   const { t } = useTranslation();
   return (
     <>
       <Title level={2}>{t('inventory')}</Title>
       <Tabs
         items={[
-          { key: 'hosts', label: t('ssh_hosts'), children: <SshHostsView rows={inventory.hosts} /> },
+          { key: 'hosts', label: t('ssh_hosts'), children: <SshHostsView rows={inventory.hosts} refresh={refresh} /> },
           { key: 'routers', label: t('routers'), children: <RoutersView rows={inventory.routers} /> },
           { key: 'identities', label: t('identities'), children: <IdentitiesView rows={inventory.identities} /> },
           { key: 'trust', label: t('trust_links'), children: <GenericTable rows={inventory.trust_relationships} /> },
@@ -1476,7 +1491,7 @@ function NetworkVpnView({ rows }: { rows: Array<Record<string, any>> }) {
   </Card>;
 }
 
-function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
+function SshHostsView({ rows, refresh }: { rows: Inventory['hosts']; refresh: () => Promise<void> }) {
   const { t } = useTranslation();
   const { user, authParams } = useAuth();
   const [selected, setSelected] = useState<React.Key[]>([]);
@@ -1486,11 +1501,10 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const [groupFilter, setGroupFilter] = useState<HostGroup | null>(null);
   const [archiveFilter, setArchiveFilter] = useState('active');
   const [keyword, setKeyword] = useState('');
-  const [mergeOpen, setMergeOpen] = useState(false);
+  const [hostAction, setHostAction] = useState<HostAction>();
   const [suggestionOpen, setSuggestionOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState<HostGroup | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [mergeValues, setMergeValues] = useState<Record<string, any>>({});
   const [newHost, setNewHost] = useState<Record<string, any>>({ ssh_port: 22, source_label: 'manual' });
   const { busy, setBusy, probeJob, pollProbe } = usePersistentSshProbeJob(user?.email, authParams);
   const [importJob, setImportJob] = useState<any | null>(null);
@@ -1505,6 +1519,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     loadGroups().catch(() => setGroups([]));
   }, [user?.email, rows.length]);
 
+  const hosts = useMemo(() => rows.map(inventoryHost), [rows]);
   const allTags = tagOptions(rows, t);
   const allSubnets = subnetOptions(rows);
   const displayRows = useMemo<Array<Record<string, any>>>(() => rows.map((row) => {
@@ -1520,14 +1535,13 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
   const groupHostIds = useMemo(() => new Set(groupFilter?.host_ids || []), [groupFilter]);
 
   const filtered = displayRows.filter((row) => {
-    const text = JSON.stringify(row).toLowerCase();
     const rowTags = (row.tags || []) as string[];
     const archived = rowTags.includes('archived');
     const rowSubnets = subnetKeys(row.host_name || primaryAlias(row));
     return (
       (!groupFilter || (row.host_ids || [row.name]).some((id: string) => groupHostIds.has(id))) &&
       (archiveFilter === 'all' || (archiveFilter === 'archived' ? archived : !archived)) &&
-      (!keyword || text.includes(keyword.toLowerCase())) &&
+      matchesHost(inventoryHost(row), keyword) &&
       (!tagFilter.length || tagFilter.every((tag) => rowTags.includes(tag))) &&
       (!subnetFilter.length || subnetFilter.some((subnet) => rowSubnets.includes(subnet)))
     );
@@ -1556,50 +1570,13 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     setSuggestionOpen(true);
   };
 
+  const startMerge = () => {
+    setHostAction({ kind: 'merge', ids: selectedHostIds });
+  };
+
   const approveSuggestionMerge = () => {
     setSuggestionOpen(false);
-    startMerge();
-  };
-
-  const startMerge = () => {
-    if (selectedHostIds.length < 2) {
-      message.warning('Select at least two hosts to merge.');
-      return;
-    }
-    const first = selectedRows[0];
-    setMergeValues({
-      alias: primaryAlias(first),
-      host_name: first.host_name || '',
-      ssh_user: first.users?.[0]?.user || '',
-      ssh_port: first.port || 22,
-      identity_file: '',
-      proxy_jump: first.proxy_jump || '',
-    });
-    setMergeOpen(true);
-  };
-
-  const merge = async () => {
-    setBusy(true);
-    try {
-      await axios.post('/api/ssh-hosts/merge', {
-        ids: selectedHostIds,
-        merged: {
-          alias: mergeValues.alias,
-          host_name: emptyToNull(mergeValues.host_name),
-          ssh_user: emptyToNull(mergeValues.ssh_user),
-          ssh_port: Number(mergeValues.ssh_port || 22),
-          identity_file: emptyToNull(mergeValues.identity_file),
-          proxy_jump: emptyToNull(mergeValues.proxy_jump),
-        },
-      }, { params: authParams() });
-      message.success(t('hosts_merged'));
-      setMergeOpen(false);
-      window.location.reload();
-    } catch (err: any) {
-      message.error(err?.response?.data?.error || t('merge_failed'));
-    } finally {
-      setBusy(false);
-    }
+    setHostAction({ kind: 'merge', ids: suggestionHostIds });
   };
 
   const probe = async () => {
@@ -1646,22 +1623,6 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
     }
   };
 
-  const archiveSelected = async (archived: boolean) => {
-    if (!selectedHostIds.length) {
-      message.warning(t('select_hosts_first'));
-      return;
-    }
-    setBusy(true);
-    try {
-      await axios.post('/api/ssh-hosts/archive', { ids: selectedHostIds, archived }, { params: authParams() });
-      message.success(archived ? t('hosts_archived') : t('hosts_unarchived'));
-      window.location.reload();
-    } catch (err: any) {
-      message.error(err?.response?.data?.error || t('archive_failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const pollImport = (jobId: string) => {
     const timer = window.setInterval(async () => {
@@ -1699,9 +1660,9 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           <Select mode="multiple" placeholder={t('tags')} value={tagFilter} onChange={setTagFilter} options={allTags} style={{ minWidth: 240 }} />
           <Select mode="multiple" placeholder={t('subnets')} value={subnetFilter} onChange={setSubnetFilter} options={allSubnets} style={{ minWidth: 260 }} />
           <Button onClick={() => setCreateOpen(true)}>{t('add_host')}</Button>
-          <Button onClick={startMerge} disabled={selectedHostIds.length < 2}>{t('merge')}</Button>
-          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(true)}>{t('archive')}</Button>
-          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => archiveSelected(false)}>{t('unarchive')}</Button>
+          <Button onClick={startMerge} disabled={selectedHostIds.length < 2 || selectedHostIds.length > 100 || selectedRows.some((row) => inventoryHost(row).archived)}>{t('merge')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => setHostAction({ kind: 'archive', ids: selectedHostIds })}>{t('archive')}</Button>
+          <Button loading={busy} disabled={!selectedHostIds.length} onClick={() => setHostAction({ kind: 'restore', ids: selectedHostIds })}>{t('unarchive')}</Button>
           <Button loading={busy} disabled={!selectedHostIds.length || selectedHostIds.length > 100} onClick={probe}>{t('probe_login')}</Button>
           <Button loading={busy} disabled={!selectedHostIds.length || selectedHostIds.length > 100} onClick={importReachable}>{t('import_from_reachable')}</Button>
         </Space>
@@ -1757,6 +1718,8 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
             { title: t('tags'), dataIndex: 'tags', render: (tags?: string[]) => <TagList tags={tags} /> },
             { title: t('alias'), dataIndex: 'aliases', render: (aliases?: string[]) => <AliasTagList aliases={aliases} /> },
             { title: t('notes'), dataIndex: 'notes', ellipsis: true },
+            { title: '操作', render: (_, row) => <Button size="small" disabled={inventoryHost(row).archived}
+              onClick={() => setHostAction({ kind: 'edit', ids: [row.name] })}>編輯</Button> },
           ]}
           expandable={{
             expandedRowRender: (row) => (
@@ -1780,19 +1743,7 @@ function SshHostsView({ rows }: { rows: Array<Record<string, any>> }) {
           }}
         />
       </Card>
-      <Modal title="Merge SSH Hosts" open={mergeOpen} onCancel={() => setMergeOpen(false)} onOk={merge} confirmLoading={busy}>
-        <Space direction="vertical" style={{ width: '100%' }}>
-          {['alias', 'host_name', 'ssh_user', 'ssh_port', 'identity_file', 'proxy_jump'].map((field) => (
-            <Input
-              key={field}
-              addonBefore={field}
-              value={mergeValues[field]}
-              onChange={(event) => setMergeValues((prev) => ({ ...prev, [field]: event.target.value }))}
-            />
-          ))}
-          <Text type="secondary">Conflicting values can be replaced here before the selected rows are merged.</Text>
-        </Space>
-      </Modal>
+      <WebHostActions rows={hosts} action={hostAction} close={() => setHostAction(undefined)} refresh={refresh} />
       <Modal
         title={t('merge_suggestion_review')}
         open={suggestionOpen}

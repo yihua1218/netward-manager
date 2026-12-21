@@ -1,0 +1,54 @@
+[
+  {
+    "alias": "station",
+    "host": "192.0.2.10",
+    "port": 22,
+    "user": "operator",
+    "identity": null,
+    "jump": null,
+    "fallback": null,
+    "source": "fixture",
+    "line": 1,
+    "archived": false,
+    "tags": ["studio"]
+  },
+  {
+    "alias": "station",
+    "host": "2001:db8::20",
+    "port": 2200,
+    "user": "builder",
+    "identity": null,
+    "jump": null,
+    "fallback": null,
+    "source": "fixture",
+    "line": 2,
+    "archived": false,
+    "tags": ["studio", "ipv6"]
+  },
+  {
+    "alias": "archive-me",
+    "host": "198.51.100.4",
+    "port": 2222,
+    "user": "reader",
+    "identity": null,
+    "jump": null,
+    "fallback": null,
+    "source": "fixture",
+    "line": 3,
+    "archived": false,
+    "tags": ["hold"]
+  },
+  {
+    "alias": "station",
+    "host": "192.0.2.10",
+    "port": 22,
+    "user": "operator",
+    "identity": null,
+    "jump": null,
+    "fallback": null,
+    "source": "fixture",
+    "line": 4,
+    "archived": false,
+    "tags": ["studio"]
+  }
+]

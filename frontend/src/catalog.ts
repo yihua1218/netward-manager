@@ -9,6 +9,7 @@ export type Entry = {
   source: string;
   line: number;
   archived: boolean;
+  tags?: string[];
 };
 export const blank: Entry = {
   alias: "",

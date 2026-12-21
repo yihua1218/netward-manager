@@ -1,10 +1,10 @@
 import { signature, type Entry } from "./catalog.ts";
 
 // Only opaque equality labels and record order are sent to a model.
-export function plan(rows: Entry[]) {
+export function plan(rows: Entry[], selection?: ReadonlySet<number>) {
   const byName = new Map<string, number[]>();
   rows.forEach((r, i) => {
-    if (r.archived) return;
+    if (r.archived || (selection && !selection.has(i))) return;
     const k = r.alias.toLowerCase();
     if (!byName.has(k)) byName.set(k, []);
     byName.get(k)!.push(i);
@@ -48,8 +48,8 @@ export function plan(rows: Entry[]) {
   });
   return { groups, candidates };
 }
-export function mergeRows(rows: Entry[], choices?: unknown) {
-  const { groups, candidates } = plan(rows);
+export function mergeRows(rows: Entry[], choices?: unknown, selection?: ReadonlySet<number>) {
+  const { groups, candidates } = plan(rows, selection);
   if (
     choices !== undefined &&
     (!Array.isArray(choices) ||

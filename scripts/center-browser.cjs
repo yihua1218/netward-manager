@@ -74,6 +74,7 @@ const assert = require("node:assert/strict");
     await search.fill("192.0.2.1");
     assert.equal(await page.locator("tbody tr.ant-table-row").count(), 1);
     await click("封存");
+    await click("確認封存");
     await search.fill("");
     await click("編輯");
     await page.getByLabel("HostName").fill("192.0.2.9");

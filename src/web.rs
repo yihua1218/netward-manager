@@ -93,7 +93,7 @@ struct MergeHostsRequest {
     merged: MergeHostValues,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct MergeHostValues {
     alias: String,
     host_name: Option<String>,
@@ -101,6 +101,12 @@ struct MergeHostValues {
     ssh_port: Option<u16>,
     identity_file: Option<String>,
     proxy_jump: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EditHostRequest {
+    previous: MergeHostValues,
+    edited: MergeHostValues,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +481,10 @@ fn app_router(state: AppState) -> Router {
         .route("/api/ssh/import", post(run_ssh_import))
         .route("/api/ssh-hosts/groups", get(ssh_host_groups))
         .route("/api/ssh-hosts", post(create_ssh_host))
+        .route(
+            "/api/ssh-hosts/entry",
+            get(ssh_host_entry).put(edit_ssh_host),
+        )
         .route("/api/ssh-hosts/archive", post(archive_ssh_hosts))
         .route("/api/ssh-hosts/merge", post(merge_ssh_hosts))
         .route("/api/ssh-hosts/probe", post(probe_ssh_hosts))
@@ -1702,22 +1712,153 @@ async fn archive_ssh_hosts(
             anyhow!("at least one host id is required"),
         );
     }
-    for id in payload.ids {
-        let sql = if payload.archived {
-            "UPDATE ssh_host_entries SET archived_at = CURRENT_TIMESTAMP WHERE owner_email = ? AND id = ?"
-        } else {
-            "UPDATE ssh_host_entries SET archived_at = NULL WHERE owner_email = ? AND id = ? AND EXISTS (SELECT 1 FROM ssh_import_sources s WHERE s.id = ssh_host_entries.source_id AND s.owner_email = ssh_host_entries.owner_email)"
-        };
-        if let Err(err) = sqlx::query(sql)
-            .bind(&user.email)
-            .bind(id)
-            .execute(&state.pool)
-            .await
-        {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, err.into());
+    let result = async {
+        let mut tx = state.pool.begin().await?;
+        for id in payload.ids.iter().collect::<BTreeSet<_>>() {
+            let sql = if payload.archived {
+                "UPDATE ssh_host_entries SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP) WHERE owner_email = ? AND id = ?"
+            } else {
+                "UPDATE ssh_host_entries SET archived_at = NULL WHERE owner_email = ? AND id = ? AND EXISTS (SELECT 1 FROM ssh_import_sources s WHERE s.id = ssh_host_entries.source_id AND s.owner_email = ssh_host_entries.owner_email)"
+            };
+            if sqlx::query(sql).bind(&user.email).bind(id).execute(&mut *tx).await?.rows_affected() != 1 {
+                return Ok::<_, sqlx::Error>(false);
+            }
         }
+        tx.commit().await?;
+        Ok(true)
+    }.await;
+    match result {
+        Ok(true) => Json(serde_json::json!({ "status": "success" })).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            anyhow!("one or more entries are unavailable"),
+        ),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
     }
-    Json(serde_json::json!({ "status": "success" })).into_response()
+}
+
+#[derive(Deserialize)]
+struct HostEntryQuery {
+    id: String,
+}
+
+fn host_values(row: &sqlx::sqlite::SqliteRow) -> MergeHostValues {
+    MergeHostValues {
+        alias: row.get("alias"),
+        host_name: row.get("host_name"),
+        ssh_user: row.get("ssh_user"),
+        ssh_port: row
+            .get::<Option<i64>, _>("ssh_port")
+            .and_then(|port| u16::try_from(port).ok()),
+        identity_file: row.get("identity_file"),
+        proxy_jump: row.get("proxy_jump"),
+    }
+}
+
+async fn ssh_host_entry(
+    State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
+    Query(query): Query<HostEntryQuery>,
+) -> impl IntoResponse {
+    let Some(user) = principal else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    match sqlx::query(
+        "SELECT alias,host_name,ssh_user,ssh_port,identity_file,proxy_jump
+                        FROM ssh_host_entries WHERE owner_email=? AND id=?",
+    )
+    .bind(&user.email)
+    .bind(&query.id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => Json(host_values(&row)).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, anyhow!("entry unavailable")),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    }
+}
+
+async fn edit_ssh_host(
+    State(state): State<AppState>,
+    Extension(Principal(principal)): Extension<Principal>,
+    Query(query): Query<HostEntryQuery>,
+    Json(payload): Json<EditHostRequest>,
+) -> impl IntoResponse {
+    let Some(user) = principal else {
+        return error(StatusCode::UNAUTHORIZED, anyhow!("login required"));
+    };
+    let previous = payload.previous;
+    let edited = payload.edited;
+    let host = edited.host_name.as_deref().unwrap_or(&edited.alias);
+    if !valid_connection(
+        &edited.alias,
+        host,
+        edited.ssh_user.as_deref(),
+        edited.ssh_port,
+        edited.identity_file.as_deref(),
+        edited.proxy_jump.as_deref(),
+    ) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            anyhow!("invalid connection fields"),
+        );
+    }
+    let result = async {
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query("SELECT h.* FROM ssh_host_entries h JOIN ssh_import_sources s
+                                 ON s.id=h.source_id AND s.owner_email=h.owner_email
+                               WHERE h.owner_email=? AND h.id=? AND h.archived_at IS NULL")
+            .bind(&user.email).bind(&query.id).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else { return Ok::<_, sqlx::Error>(None); };
+        if host_values(&row) != previous {
+            return Ok(None);
+        }
+        let same_connection = host == previous.host_name.as_deref().unwrap_or(&previous.alias)
+            && edited.ssh_user == previous.ssh_user
+            && edited.ssh_port.unwrap_or(22) == previous.ssh_port.unwrap_or(22)
+            && edited.identity_file == previous.identity_file
+            && edited.proxy_jump == previous.proxy_jump;
+        let id = if same_connection {
+            sqlx::query("UPDATE ssh_host_entries SET alias=?, host_name=?, ssh_port=? WHERE owner_email=? AND id=?")
+                .bind(&edited.alias).bind(&edited.host_name).bind(edited.ssh_port.map(i64::from))
+                .bind(&user.email).bind(&query.id).execute(&mut *tx).await?;
+            query.id
+        } else {
+            // Keep observations on the original connection record and retain it for restoration.
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut tags = row_tags(&row);
+            tags.retain(|tag| tag != "can-login" && tag != "cannot-login");
+            sqlx::query("INSERT INTO ssh_import_sources
+                (id,owner_email,source_label,source_host,source_user,source_port,config_paths,key_dir)
+                VALUES (?,?,'edited',?,'operator',22,'[]','')")
+                .bind(&id).bind(&user.email).bind(&id).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO ssh_host_entries
+                (id,owner_email,source_id,source_label,source_host,source_user,source_port,alias,host_name,ssh_user,ssh_port,identity_file,proxy_jump,options_json,tags_json)
+                VALUES (?,?,?,'edited',?,'operator',22,?,?,?,?,?,?,?,?)")
+                .bind(&id).bind(&user.email).bind(&id).bind(&id)
+                .bind(&edited.alias).bind(&edited.host_name).bind(&edited.ssh_user)
+                .bind(edited.ssh_port.map(i64::from)).bind(&edited.identity_file).bind(&edited.proxy_jump)
+                .bind(row.get::<String, _>("options_json"))
+                .bind(serde_json::json!(tags).to_string()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE ssh_host_entries SET archived_at=CURRENT_TIMESTAMP WHERE owner_email=? AND id=?")
+                .bind(&user.email).bind(&query.id).execute(&mut *tx).await?;
+            id
+        };
+        tx.commit().await?;
+        Ok(Some(id))
+    }.await;
+    match result {
+        Ok(Some(id)) => Json(serde_json::json!({ "status": "success", "id": id })).into_response(),
+        Ok(None) => error(
+            StatusCode::CONFLICT,
+            anyhow!("entry changed or is unavailable; refresh before editing"),
+        ),
+        Err(sqlx::Error::Database(err)) if err.is_unique_violation() => error(
+            StatusCode::CONFLICT,
+            anyhow!("this alias already exists in the same source"),
+        ),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.into()),
+    }
 }
 
 async fn create_ssh_host(
