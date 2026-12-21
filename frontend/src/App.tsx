@@ -56,7 +56,7 @@ import {
 } from '@ant-design/icons';
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from './AuthContext';
+import { useAuth, type User } from './AuthContext';
 import { TopologyPage } from './pages/TopologyPage';
 
 const { Header, Content, Footer } = Layout;
@@ -153,12 +153,26 @@ const emptyInventory: Inventory = {
 
 const App: React.FC = () => {
   const { t, i18n } = useTranslation();
-  const { user, loading: authLoading, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
-  const [sso, setSso] = useState<boolean|null>(null);
-  useEffect(() => { axios.get('/api/auth/options').then(({data})=>setSso(data.sso)).catch(()=>message.error('無法載入登入選項')); }, []);
+  const { user, status: authStatus, requestMagicLink, verifyToken, refreshUser, logout, authParams } = useAuth();
+  const [loginMethod, setLoginMethod] = useState<'checking' | 'sso' | 'email' | 'error'>('checking');
+  const loadLoginMethod = async () => {
+    setLoginMethod('checking');
+    try {
+      const { data } = await axios.get('/api/auth/options', { timeout: 15000 });
+      if (typeof data?.sso !== 'boolean') throw new Error('Invalid login options');
+      setLoginMethod(data.sso ? 'sso' : 'email');
+    } catch {
+      setLoginMethod('error');
+    }
+  };
+  useEffect(() => {
+    if (authStatus === 'guest') void loadLoginMethod();
+  }, [authStatus]);
   const [active, setActive] = useState(PATH_TO_KEY[window.location.pathname] || 'dashboard');
   const [inventory, setInventory] = useState<Inventory>(emptyInventory);
   const [networkReport, setNetworkReport] = useState<NetworkReport>({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
+  const [dataOwner, setDataOwner] = useState<User | null>(null);
+  const [detailsReady, setDetailsReady] = useState(false);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [problemReports, setProblemReports] = useState<ProblemReport[]>([]);
@@ -170,31 +184,39 @@ const App: React.FC = () => {
   const [error, setError] = useState('');
   const verificationStarted = useRef(false);
   const loadEpoch = useRef(0);
+  const currentDataUser = useRef<User | null>(null);
 
   const load = async () => {
+    if (!user || currentDataUser.current !== user) return;
     const request = ++loadEpoch.current;
+    setDataOwner(user);
     setLoading(true);
     setError('');
+    setSummary(null);
+    setDetailsReady(false);
+    if (dataOwner !== user) {
+      setInventory(emptyInventory);
+      setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
+      setConfig('');
+      setConfigVersion('');
+      setSettings(null);
+      setProblemReports([]);
+    }
+
+    const params = authParams();
+    const summaryRequest = axios.get<Summary>('/api/summary', { params }).then(({ data }) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid summary');
+      if (request === loadEpoch.current) setSummary(data);
+    }).catch(() => {
+      if (request === loadEpoch.current) setError(t('dashboard_data_failed'));
+    });
+
     try {
-      const summaryRes = await axios.get('/api/summary', { params: authParams() });
-      if (request !== loadEpoch.current) return;
-      setSummary(summaryRes.data);
-
-      if (!user) {
-        setInventory(emptyInventory);
-        setNetworkReport({ networks: [], routes: [], vpns: [], router_clients: [], router_topology: [] });
-        setConfig('');
-        setConfigVersion('');
-        setSettings(null);
-        setProblemReports([]);
-        return;
-      }
-
       const [inventoryRes, networkRes, previewRes, reportsRes] = await Promise.all([
-        axios.get('/api/inventory', { params: authParams() }),
-        axios.get('/api/networks', { params: authParams() }),
-        axios.get('/api/config/preview', { params: authParams() }),
-        axios.get('/api/problem-reports', { params: authParams() }),
+        axios.get('/api/inventory', { params }),
+        axios.get('/api/networks', { params }),
+        axios.get('/api/config/preview', { params }),
+        axios.get('/api/problem-reports', { params }),
       ]);
       if (request !== loadEpoch.current) return;
       setInventory(inventoryRes.data);
@@ -202,9 +224,10 @@ const App: React.FC = () => {
       setConfig(previewRes.data.config || '');
       setConfigVersion(previewRes.data.version || '');
       setProblemReports(reportsRes.data.reports || []);
+      setDetailsReady(true);
 
       if (user.role === 'admin') {
-        const settingsRes = await axios.get('/api/settings', { params: authParams() });
+        const settingsRes = await axios.get('/api/settings', { params });
         if (request === loadEpoch.current) setSettings(settingsRes.data);
       } else {
         setSettings(null);
@@ -212,6 +235,7 @@ const App: React.FC = () => {
     } catch (err: any) {
       if (request === loadEpoch.current) setError(err?.response?.data?.error || 'Unable to load Netward data.');
     } finally {
+      await summaryRequest;
       if (request === loadEpoch.current) setLoading(false);
     }
   };
@@ -238,8 +262,13 @@ const App: React.FC = () => {
   }, [verifyToken]);
 
   useEffect(() => {
-    if (!authLoading) load();
-  }, [authLoading, user?.email, user?.role]);
+    currentDataUser.current = user;
+    if (user) void load();
+    return () => {
+      currentDataUser.current = null;
+      ++loadEpoch.current;
+    };
+  }, [user]);
 
   const initInventory = async () => {
     try {
@@ -298,23 +327,27 @@ const App: React.FC = () => {
     ],
   };
 
-  const issues = summary?.validation?.issues || [];
+  const hasCurrentData = Boolean(user && dataOwner === user);
+  const currentSummary = hasCurrentData ? summary : null;
+  const validation = currentSummary?.validation?.issues;
+  const hasValidation = Array.isArray(validation);
+  const issues = hasValidation ? validation : [];
   const errorCount = issues.filter((i) => i.severity === 'error').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
 
   const metricCards = useMemo(
     () => [
-      { title: t('networks'), value: summary?.network_status === 'observed' ? summary.networks : '—', icon: <PartitionOutlined /> },
-      { title: t('routers'), value: summary?.routers || 0, icon: <CloudServerOutlined /> },
-      { title: t('ssh_hosts'), value: summary?.hosts || 0, icon: <ApiOutlined /> },
-      { title: t('identities'), value: summary?.identities || 0, icon: <KeyOutlined /> },
-      { title: t('vpn_profiles'), value: summary?.vpn_profiles || 0, icon: <BranchesOutlined /> },
-      { title: t('trust_links'), value: summary?.trust_relationships || 0, icon: <SafetyCertificateOutlined /> },
-      { title: t('archived_hosts'), value: summary?.archived_hosts || 0, icon: <LockOutlined /> },
-      { title: t('duplicate_hosts'), value: summary?.duplicate_hosts || 0, icon: <ApiOutlined /> },
-      { title: t('merge_suggestions'), value: summary?.merge_suggestions || 0, icon: <BranchesOutlined /> },
+      { title: t('networks'), value: currentSummary?.network_status === 'observed' ? currentSummary.networks ?? '—' : '—', icon: <PartitionOutlined /> },
+      { title: t('routers'), value: currentSummary?.routers ?? '—', icon: <CloudServerOutlined /> },
+      { title: t('ssh_hosts'), value: currentSummary?.hosts ?? '—', icon: <ApiOutlined /> },
+      { title: t('identities'), value: currentSummary?.identities ?? '—', icon: <KeyOutlined /> },
+      { title: t('vpn_profiles'), value: currentSummary?.vpn_profiles ?? '—', icon: <BranchesOutlined /> },
+      { title: t('trust_links'), value: currentSummary?.trust_relationships ?? '—', icon: <SafetyCertificateOutlined /> },
+      { title: t('archived_hosts'), value: currentSummary?.archived_hosts ?? '—', icon: <LockOutlined /> },
+      { title: t('duplicate_hosts'), value: currentSummary?.duplicate_hosts ?? '—', icon: <ApiOutlined /> },
+      { title: t('merge_suggestions'), value: currentSummary?.merge_suggestions ?? '—', icon: <BranchesOutlined /> },
     ],
-    [summary, t],
+    [currentSummary, t],
   );
 
   const menuItems = [
@@ -361,34 +394,20 @@ const App: React.FC = () => {
             style={{ flex: 1, minWidth: 0, borderBottom: 0, background: 'transparent' }}
             items={menuItems}
           />
-          {user ? (
+          {user && (
             <Space>
               <Tag color={user.role === 'admin' ? 'blue' : 'green'}>{user.role}</Tag>
               <Text className="user-email">{user.email}</Text>
-              <Button icon={<LogoutOutlined />} onClick={() => logout().then(() => { ++loadEpoch.current; setSummary(null); setInventory(emptyInventory); }).catch(() => message.error('Logout failed. Retry to end the server session.'))} />
+              <Button aria-label={t('logout')} icon={<LogoutOutlined />} onClick={() => logout().catch(() => message.error('Logout failed. Retry to end the server session.'))} />
             </Space>
-          ) : sso===null ? null : sso ? (
-            <Button type="primary" href="/api/auth/start" icon={<LoginOutlined />}>Yihua 登入 · Passkey</Button>
-          ) : (
-            <Space.Compact className="login-compact">
-              <Input
-                placeholder="email@example.com"
-                value={loginEmail}
-                onChange={(event) => setLoginEmail(event.target.value)}
-                onPressEnter={handleLogin}
-              />
-              <Button type="primary" icon={<LoginOutlined />} loading={loginSending} onClick={handleLogin}>
-                {t('login')}
-              </Button>
-            </Space.Compact>
           )}
           <Dropdown menu={languageMenu} placement="bottomRight">
             <Button type="text" icon={<GlobalOutlined />}>{i18n.language === 'en' ? 'EN' : '繁中'}</Button>
           </Dropdown>
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={load} />
+          <Button aria-label={t('refresh')} icon={<ReloadOutlined />} loading={hasCurrentData && loading} onClick={user ? load : refreshUser} />
         </Header>
         <Content className="content">
-          {error && (
+          {hasCurrentData && error && (
             <Alert
               type="warning"
               showIcon
@@ -398,34 +417,67 @@ const App: React.FC = () => {
               style={{ marginBottom: 18 }}
             />
           )}
-          {sso && !user && !authLoading && <Card style={{maxWidth:620,margin:'60px auto'}}>
-            <Title level={2}>管理你的 SSH 連線</Title>
-            <Paragraph>使用 auth.yihua.app 的共用帳號登入。可在驗證頁選擇 Passkey。登入後即可整理主機、查看差異及配對裝置。</Paragraph>
-            <Button size="large" type="primary" href="/api/auth/start">前往 Yihua 登入</Button>
-          </Card>}
-          {active === 'dashboard' && (!sso||user) && (
+          {authStatus === 'checking' && (
+            <Alert type="info" showIcon message={t('session_checking')} />
+          )}
+          {authStatus === 'error' && (
+            <Alert type="error" showIcon message={t('session_check_failed')}
+              action={<Button onClick={refreshUser}>{t('retry')}</Button>} />
+          )}
+          {authStatus === 'guest' && (
+            <Card style={{ maxWidth: 620, margin: '60px auto' }}>
+              <Title level={2}>{t('session_missing')}</Title>
+              {loginMethod === 'checking' && <Paragraph>{t('login_options_loading')}</Paragraph>}
+              {loginMethod === 'error' && (
+                <Alert type="warning" showIcon message={t('login_options_failed')}
+                  action={<Button onClick={loadLoginMethod}>{t('retry')}</Button>} />
+              )}
+              {loginMethod === 'sso' && (
+                <>
+                  <Paragraph>{t('session_missing_sso')}</Paragraph>
+                  <Button size="large" type="primary" href="/api/auth/start" icon={<LoginOutlined />}>{t('login_yihua')}</Button>
+                </>
+              )}
+              {loginMethod === 'email' && (
+                <Space.Compact className="login-compact">
+                  <Input
+                    aria-label={t('email')}
+                    placeholder="email@example.com"
+                    value={loginEmail}
+                    onChange={(event) => setLoginEmail(event.target.value)}
+                    onPressEnter={handleLogin}
+                  />
+                  <Button type="primary" icon={<LoginOutlined />} loading={loginSending} onClick={handleLogin}>
+                    {t('login')}
+                  </Button>
+                </Space.Compact>
+              )}
+            </Card>
+          )}
+          {active === 'dashboard' && user && (
             <Dashboard
+              key={user.id}
               metrics={metricCards}
-              errorCount={errorCount}
-              warningCount={warningCount}
-              inventory={inventory}
-              isGuest={!user}
-              reports={problemReports}
-              isAdmin={user?.role === 'admin'}
+              errorCount={hasValidation ? errorCount : null}
+              warningCount={hasValidation ? warningCount : null}
+              inventory={hasCurrentData && detailsReady ? inventory : null}
+              reports={hasCurrentData && detailsReady ? problemReports : null}
+              isAdmin={user.role === 'admin'}
+              loading={!hasCurrentData || loading}
               onOpenValidation={() => navigateTo('validation')}
               onRefresh={load}
             />
           )}
           {active === 'assistant' && <AssistantPage />}
           {active === 'center' && user && <Center key={user.email} demo={location.hostname==='127.0.0.1' && user.email==='demo@netward.invalid'} />}
-          {active === 'inventory' && user && <InventoryView inventory={inventory} />}
-          {active === 'networks' && user && <NetworksPage report={networkReport} />}
-          {active === 'validation' && user && <ValidationView issues={issues} />}
-          {active === 'settings' && user && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} configVersion={configVersion} inventory={inventory} networkReport={networkReport} />}
-          {active === 'about' && <AboutView summary={summary} />}
+          {active === 'inventory' && user && hasCurrentData && <InventoryView inventory={inventory} />}
+          {active === 'networks' && user && hasCurrentData && <NetworksPage report={networkReport} />}
+          {active === 'validation' && user && hasCurrentData && <ValidationView issues={issues} />}
+          {active === 'settings' && user && hasCurrentData && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} configVersion={configVersion} inventory={inventory} networkReport={networkReport} />}
+          {active === 'about' && <AboutView summary={currentSummary} />}
         </Content>
         <Footer style={{ textAlign: 'center', background: 'transparent' }}>
-          Netward Manager / 網境管家 · guest summary, user inventory, admin settings
+          Netward Manager / 網境管家
         </Footer>
       </Layout>
     </ConfigProvider>
@@ -437,27 +489,27 @@ function Dashboard({
   errorCount,
   warningCount,
   inventory,
-  isGuest,
   reports,
   isAdmin,
+  loading,
   onOpenValidation,
   onRefresh,
 }: {
   metrics: Array<{ title: string; value: number | string; icon: React.ReactNode }>;
-  errorCount: number;
-  warningCount: number;
-  inventory: Inventory;
-  isGuest: boolean;
-  reports: ProblemReport[];
-  isAdmin?: boolean;
+  errorCount: number | null;
+  warningCount: number | null;
+  inventory: Inventory | null;
+  reports: ProblemReport[] | null;
+  isAdmin: boolean;
+  loading: boolean;
   onOpenValidation: () => void;
   onRefresh: () => void;
 }) {
   const { t } = useTranslation();
   const { authParams } = useAuth();
   const [reportReplies, setReportReplies] = useState<Record<string, string>>({});
-  const unreadReports = reports.filter((report) => !report.read_at).length;
-  const openReports = reports.filter((report) => report.status !== 'closed' && report.status !== 'handled').length;
+  const unreadReports = reports?.filter((report) => !report.read_at).length;
+  const openReports = reports?.filter((report) => report.status !== 'closed' && report.status !== 'handled').length;
   const updateReport = async (report: ProblemReport, status: string, adminReply?: string) => {
     await axios.put(`/api/problem-reports/${report.id}`, {
       status,
@@ -476,15 +528,7 @@ function Dashboard({
           Central inventory for routers, VPN profiles, SSH hosts, identities, and trust relationships.
         </Paragraph>
       </div>
-      {isGuest && (
-        <Alert
-          type="info"
-          showIcon
-          message={t('guest_view')}
-          description={t('guest_view_desc')}
-          style={{ marginBottom: 18 }}
-        />
-      )}
+      {loading && <Alert type="info" showIcon message={t('dashboard_data_loading')} style={{ marginBottom: 18 }} />}
       <Row gutter={[16, 16]} className="metric-row">
         {metrics.map((metric) => (
           <Col xs={12} md={8} xl={4} key={metric.title}>
@@ -498,17 +542,19 @@ function Dashboard({
         <Col xs={24} lg={15}>
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
             <Card title={t('readiness')} className="soft-card">
-              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
-                  <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
-                </Button>
-                <Button type="link" className="inline-status-link" disabled={isGuest} onClick={onOpenValidation}>
-                  <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
-                </Button>
-                <Text type="secondary">{t('database_hint')}</Text>
-              </Space>
+              {errorCount === null || warningCount === null ? <Text>{t('validation_unavailable')}</Text> : (
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                    <Badge status={errorCount ? 'error' : 'success'} text={errorCount ? t('blocking_issues_count', { count: errorCount }) : t('no_blocking_issues')} />
+                  </Button>
+                  <Button type="link" className="inline-status-link" onClick={onOpenValidation}>
+                    <Badge status={warningCount ? 'warning' : 'success'} text={warningCount ? t('warnings_count', { count: warningCount }) : t('no_warnings')} />
+                  </Button>
+                  <Text type="secondary">{t('database_hint')}</Text>
+                </Space>
+              )}
             </Card>
-            {!isGuest && (
+            {inventory && (
               <Card title="Recent Inventory" className="soft-card table-card">
                 <Table
                   size="small"
@@ -536,7 +582,7 @@ function Dashboard({
         </Col>
         <Col xs={24} lg={15}>
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            {!isGuest && (
+            {reports && (
               <Card title={isAdmin ? t('all_problem_reports') : t('my_problem_reports')} className="soft-card table-card">
                 <Table
                   size="small"
@@ -649,7 +695,7 @@ function AboutView({ summary }: { summary: Summary | null }) {
               <Text><strong>{t('version')}:</strong> {about?.version || '-'}</Text>
               <Text><strong>{t('auth')}:</strong> {about?.auth || '-'}</Text>
               <Text><strong>{t('database')}:</strong> {about?.database || '-'}</Text>
-              <Text><strong>{t('users')}:</strong> {summary?.users || 0}</Text>
+              <Text><strong>{t('users')}:</strong> {summary?.users ?? '—'}</Text>
               <Text><strong>{t('assistant')}:</strong> {about?.assistant_name || 'Netward Assistant'}</Text>
               <Text type="secondary">{about?.assistant_scope || t('assistant_scope')}</Text>
             </Space>
