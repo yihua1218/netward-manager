@@ -1376,7 +1376,7 @@ async fn host_search_browser() {
     } else {
         0
     };
-    let listener = tokio::net::TcpListener::bind(([127, 0, 0, 1], port))
+    let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
     .await
     .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
