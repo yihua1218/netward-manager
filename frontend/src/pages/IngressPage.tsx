@@ -2,6 +2,7 @@ import { Alert, Card, Descriptions, Empty, Input, Select, Space, Table, Tag, Typ
 import axios from 'axios';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { IngressProposals } from './IngressProposals';
 
 type Health = 'healthy' | 'unhealthy' | 'unknown' | 'not-configured';
 type Receipt = { source: string; state: string; observed_at: string; revision?: string; reference?: string };
@@ -82,7 +83,8 @@ function routeWarnings(route: Route, context: Route[], now: number, labels: type
 
 export function IngressPage() {
   const { i18n } = useTranslation();
-  const labels = i18n.language.startsWith('zh') ? captions.zh : captions.en;
+  const zh = i18n.language.startsWith('zh');
+  const labels = zh ? captions.zh : captions.en;
   const [inventory, setInventory] = useState<Inventory>();
   const [failed, setFailed] = useState(false);
   const [version, setVersion] = useState<string>();
@@ -115,10 +117,14 @@ export function IngressPage() {
     return () => request.abort();
   }, [after, baseline]);
 
-  if (failed) return <Alert type="error" showIcon message={labels.error} />;
-  if (!inventory) return <Card loading title={labels.title} />;
-  if (!inventory.configured) return <Card title={labels.title}><Empty description={labels.unconfigured} /></Card>;
-  if (!snapshot) return <Card title={labels.title}><Empty description={labels.empty} /></Card>;
+  if (!inventory && !failed) return <Card loading title={labels.title} />;
+  if (failed || !snapshot || !inventory?.configured) return (
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      {failed ? <Alert type="error" showIcon message={labels.error} />
+        : <Card title={labels.title}><Empty description={inventory?.configured ? labels.empty : labels.unconfigured} /></Card>}
+      <IngressProposals snapshotId="" latest={false} rules={[]} zh={zh} />
+    </Space>
+  );
 
   const term = query.trim().toLowerCase();
   const rows = snapshot.rows.filter((route) => (!health || route.health === health)
@@ -168,6 +174,8 @@ export function IngressPage() {
           </li>
         ))}</ul>}
       </Card>}
+      <IngressProposals snapshotId={snapshot.id} latest={inventory.snapshots[0].id === snapshot.id}
+        selected={selected} rules={snapshot.rows} zh={zh} />
       {diffFailed && <Alert type="error" message={labels.diffError} />}
       {difference?.before === baseline && difference?.after === snapshot.id && <Card title={labels.changes}>
         {difference.changes.length ? <ul>{difference.changes.map((change) => (

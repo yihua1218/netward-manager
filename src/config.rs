@@ -18,6 +18,7 @@ pub struct Config {
     pub initial_ssh_host: Option<String>,
     pub initial_ssh_config_paths: Vec<String>,
     pub initial_ssh_key_dir: String,
+    pub ingress_synthetic: bool,
     pub ingress_snapshot_file: Option<std::path::PathBuf>,
 }
 
@@ -74,6 +75,7 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .collect(),
             initial_ssh_key_dir: std::env::var("NETWARD_INITIAL_SSH_KEY_DIR").unwrap_or_default(),
+            ingress_synthetic: bool_env("NETWARD_INGRESS_SYNTHETIC", false),
             ingress_snapshot_file: std::env::var_os("NETWARD_INGRESS_SNAPSHOT_FILE")
                 .filter(|path| !path.is_empty())
                 .map(std::path::PathBuf::from),

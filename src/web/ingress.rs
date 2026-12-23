@@ -1,3 +1,5 @@
+pub(crate) mod proposals;
+
 use super::{error, AppState, Principal};
 use anyhow::{anyhow, Result};
 use axum::{

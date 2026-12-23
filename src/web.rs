@@ -455,6 +455,8 @@ fn app_router_with_dist(state: AppState, dist: &std::path::Path) -> Router {
         .route("/api/inventory", get(get_inventory))
         .route("/api/ingress/snapshots", get(ingress::snapshots))
         .route("/api/ingress/diff", get(ingress::diff))
+        .route("/api/ingress/proposals", get(ingress::proposals::list).post(ingress::proposals::create))
+        .route("/api/ingress/proposals/:id", post(ingress::proposals::transition))
         .route("/api/networks", get(networks))
         .route("/api/topology", get(get_topology))
         .route(
