@@ -59,6 +59,7 @@ import {
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
 import { useAuth, type User } from './AuthContext';
+import { IngressPage } from './pages/IngressPage';
 import { TopologyPage } from './pages/TopologyPage';
 
 const { Header, Content, Footer } = Layout;
@@ -68,6 +69,7 @@ const PATH_TO_KEY: Record<string, string> = {
   '/dashboard': 'dashboard',
   '/center': 'center',
   '/inventory': 'inventory',
+  '/ingress': 'ingress',
   '/topology': 'networks',
   '/config': 'settings',
   '/networks': 'networks',
@@ -81,6 +83,7 @@ const KEY_TO_PATH: Record<string, string> = {
   dashboard: '/dashboard',
   center: '/center',
   inventory: '/inventory',
+  ingress: '/ingress',
   networks: '/networks',
   validation: '/validation',
   assistant: '/assistant',
@@ -360,6 +363,7 @@ const App: React.FC = () => {
       { key: 'networks', icon: <BranchesOutlined />, label: t('networks') },
       { key: 'validation', icon: <CheckCircleOutlined />, label: t('validation') },
     ] : []),
+    ...(user?.role === 'admin' ? [{ key: 'ingress', icon: <GlobalOutlined />, label: t('ingress') }] : []),
     { key: 'assistant', icon: <RobotOutlined />, label: t('assistant') },
     ...(user ? [{ key: 'settings', icon: <SettingOutlined />, label: t('settings') }] : []),
     { key: 'about', icon: <InfoCircleOutlined />, label: t('about') },
@@ -481,6 +485,8 @@ const App: React.FC = () => {
           {active === 'assistant' && <AssistantPage />}
           {active === 'center' && user && <Center key={user.email} demo={location.hostname==='127.0.0.1' && user.email==='demo@netward.invalid'} />}
           {active === 'inventory' && user && hasCurrentData && <InventoryView inventory={inventory} refresh={load} />}
+          {active === 'ingress' && user?.role === 'admin' && <IngressPage key={user.id} />}
+          {active === 'ingress' && user?.role === 'user' && <Alert type="warning" message={t('admin_required')} />}
           {active === 'networks' && user && hasCurrentData && <NetworksPage report={networkReport} />}
           {active === 'validation' && user && hasCurrentData && <ValidationView issues={issues} />}
           {active === 'settings' && user && hasCurrentData && <SettingsView settings={settings} onRunBackup={load} email={user.email} isAdmin={user.role === 'admin'} config={config} configVersion={configVersion} inventory={inventory} networkReport={networkReport} />}

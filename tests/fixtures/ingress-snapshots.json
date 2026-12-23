@@ -1,0 +1,200 @@
+{
+  "schema": "netward.ingress/v1",
+  "snapshots": [
+    {
+      "id": "preview-1",
+      "at": "2026-12-24T04:42:00+08:00",
+      "rows": [
+        {
+          "id": "portal-one",
+          "host": "portal.example.test",
+          "network": "public",
+          "dns": "CNAME \u2192 one-ddns.example.test",
+          "edge": "Cloud proxy \u2192 edge-one",
+          "port": 443,
+          "sni": "portal.example.test",
+          "method": "GET",
+          "path": "/",
+          "backend": "portal \u00b7 restricted origin",
+          "owner": "Platform",
+          "health": "healthy",
+          "source": "DNS + HAProxy + HTTPS receipt",
+          "confidence": "verified",
+          "last_verified": "2026-12-24T04:41:00+08:00",
+          "tls_expiry": "2027-01-03",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-24T04:41:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        },
+        {
+          "id": "portal-alt",
+          "host": "portal.example.test",
+          "network": "public",
+          "dns": "same DNS",
+          "edge": "edge-old",
+          "port": 443,
+          "sni": "portal.example.test",
+          "method": "GET",
+          "path": "/",
+          "backend": "portal \u00b7 previous origin",
+          "owner": "Platform",
+          "health": "unknown",
+          "source": "HAProxy pending inventory",
+          "confidence": "observed",
+          "last_verified": "2026-12-23T03:00:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-23T03:00:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        },
+        {
+          "id": "portal-lan",
+          "host": "portal.example.test",
+          "network": "LAN",
+          "dns": "split DNS",
+          "edge": "LAN edge",
+          "port": 443,
+          "sni": "portal.example.test",
+          "method": "GET",
+          "path": "/",
+          "backend": "192.0.2.42:8443",
+          "owner": "Platform",
+          "health": "healthy",
+          "source": "LAN DNS",
+          "confidence": "observed",
+          "last_verified": "2026-12-24T04:30:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-24T04:30:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        },
+        {
+          "id": "tools",
+          "host": "tools.example.test",
+          "network": "public",
+          "dns": "A record",
+          "edge": "edge-two",
+          "port": 443,
+          "sni": "tools.example.test",
+          "method": "POST",
+          "path": "/mcp",
+          "backend": "unknown",
+          "owner": "Unknown",
+          "health": "not-configured",
+          "source": "DNS + missing backend declaration",
+          "confidence": "observed",
+          "last_verified": "2026-12-24T04:33:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-24T04:33:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        },
+        {
+          "id": "wildcard",
+          "host": "*.example.test",
+          "network": "public",
+          "dns": "wildcard DNS rule",
+          "edge": "unknown",
+          "port": 443,
+          "sni": "unknown",
+          "method": "GET",
+          "path": "unknown",
+          "backend": "unknown",
+          "owner": "Unknown",
+          "health": "unknown",
+          "source": "DNS rule only",
+          "confidence": "observed",
+          "last_verified": "2026-12-22T04:33:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-22T04:33:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        },
+        {
+          "id": "status",
+          "host": "status.example.test",
+          "network": "public",
+          "dns": "A record",
+          "edge": "edge-two",
+          "port": 80,
+          "sni": "\u2014",
+          "method": "GET",
+          "path": "/",
+          "backend": "status service",
+          "owner": "Platform",
+          "health": "unhealthy",
+          "source": "HTTPS probe receipt",
+          "confidence": "verified",
+          "last_verified": "2026-12-24T04:31:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-24T04:31:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "preview-0",
+      "at": "2026-12-23T04:42:00+08:00",
+      "rows": [
+        {
+          "id": "portal-one",
+          "host": "portal.example.test",
+          "network": "public",
+          "dns": "CNAME \u2192 old-ddns.example.test",
+          "edge": "edge-old",
+          "port": 443,
+          "sni": "portal.example.test",
+          "method": "GET",
+          "path": "/",
+          "backend": "portal \u00b7 previous origin",
+          "owner": "Platform",
+          "health": "healthy",
+          "source": "HTTPS receipt",
+          "confidence": "verified",
+          "last_verified": "2026-12-23T04:41:00+08:00",
+          "observations": [
+            {
+              "source": "haproxy",
+              "state": "observed",
+              "observed_at": "2026-12-23T04:41:00+08:00",
+              "revision": "synthetic-config-v1",
+              "reference": "synthetic-receipt"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

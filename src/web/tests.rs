@@ -1529,3 +1529,325 @@ async fn static_brand_and_favicon_assets_serve_without_spa_fallback() {
 
     let _ = std::fs::remove_dir_all(&dist_dir);
 }
+
+#[tokio::test]
+async fn ingress_receipts_require_the_existing_admin_session() {
+    let mut state = test_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("receipts.json");
+    std::fs::write(
+        &path,
+        include_str!("../../tests/fixtures/ingress-snapshots.json"),
+    )
+    .unwrap();
+    state.config.ingress_snapshot_file = Some(path.clone());
+    let app = app_router(state.clone());
+    let list = "/api/ingress/snapshots";
+    let compare = "/api/ingress/diff?before=preview-0&after=preview-1";
+    let viewer = sign_in(&state, &app, OWNER).await;
+    let admin = sign_in(&state, &app, ADMIN).await;
+
+    assert_eq!(
+        call(&app, Method::GET, list, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for uri in [list, compare] {
+        let (status, _, body) = call(&app, Method::GET, uri, Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.contains("portal.example.test"));
+    }
+    let (status, headers, body) = call(&app, Method::GET, list, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["snapshots"][0]["id"], "preview-1");
+    assert!(body.contains("synthetic-receipt"));
+    assert!(body.contains("not-configured"));
+
+    let (status, _, body) = call(&app, Method::GET, compare, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let diff: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(diff["changes"].as_array().unwrap().iter().any(|change| {
+        change["id"] == "portal-one"
+            && change["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("dns"))
+    }));
+    assert_ne!(
+        call(&app, Method::POST, list, Some(&admin), None).await.0,
+        StatusCode::OK
+    );
+
+    std::fs::write(&path, r#"{"schema":"unknown","snapshots":[]}"#).unwrap();
+    let (status, _, body) = call(&app, Method::GET, list, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains(path.to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn unconfigured_ingress_returns_empty_inventory() {
+    let mut state = test_state().await;
+    state.config.ingress_snapshot_file = None;
+    let app = app_router(state.clone());
+    let admin = sign_in(&state, &app, ADMIN).await;
+    let (status, _, body) = call(
+        &app,
+        Method::GET,
+        "/api/ingress/snapshots",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"configured": false, "snapshots": []})
+    );
+}
+
+#[tokio::test]
+async fn ingress_proposal_workflow_preserves_audit_and_never_applies_live() {
+    use serde_json::{json, Value};
+
+    let mut state = test_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("proposal-fixture.json");
+    let mut sample: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/ingress-snapshots.json")).unwrap();
+    let base = sample["snapshots"][0]["rows"][0].clone();
+    let mut replacement = base.clone();
+    replacement["id"] = json!("candidate");
+    replacement["path"] = json!("/preview-target");
+    replacement["backend"] = json!("synthetic replacement");
+    let mut out_of_scope = replacement.clone();
+    out_of_scope["id"] = json!("other-network");
+    out_of_scope["network"] = json!("other-network");
+    sample["snapshots"][0]["rows"] = json!([base, replacement, out_of_scope]);
+    sample["snapshots"][0]["id"] = json!("fixture-baseline");
+    std::fs::write(&path, sample.to_string()).unwrap();
+    state.config.ingress_snapshot_file = Some(path.clone());
+    state.config.ingress_synthetic = true;
+    let app = app_router(state.clone());
+    let admin = sign_in(&state, &app, ADMIN).await;
+    let user = sign_in(&state, &app, OWNER).await;
+    let api = "/api/ingress/proposals";
+    let input = |version: &str, target: &str| {
+        Some(json!({"snapshot_id":version, "route_id":"portal-one", "replacement_route_id":target}))
+    };
+    assert_eq!(
+        call(&app, Method::GET, api, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            api,
+            Some(&user),
+            input("fixture-baseline", "candidate")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            api,
+            Some(&admin),
+            input("fixture-baseline", "other-network")
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            api,
+            Some(&admin),
+            input("older", "candidate")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    let create = || {
+        call(
+            &app,
+            Method::POST,
+            api,
+            Some(&admin),
+            input("fixture-baseline", "candidate"),
+        )
+    };
+    let (status, _, body) = create().await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(first["preview"]["after"], "synthetic replacement");
+    assert!(first["preview"]["conflicts_after"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let endpoint = format!("{api}/{}", first["id"].as_str().unwrap());
+    let move_to = |revision, action| Some(json!({"expected_revision": revision, "action": action}));
+    let (status, _, body) = call(
+        &app,
+        Method::POST,
+        &endpoint,
+        Some(&admin),
+        move_to(0, "approve"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            &endpoint,
+            Some(&admin),
+            move_to(0, "simulate_healthy")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, _, body) = call(
+        &app,
+        Method::POST,
+        &endpoint,
+        Some(&admin),
+        move_to(1, "simulate_unhealthy"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["stage"], "rolled_back");
+    assert_eq!(result["effective_backend"], first["preview"]["before"]);
+    assert_eq!(
+        result["audit"].as_array().unwrap().last().unwrap()["event"],
+        "synthetic_baseline_restored"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sample.to_string());
+
+    let (_, _, body) = create().await;
+    let second: Value = serde_json::from_str(&body).unwrap();
+    let endpoint = format!("{api}/{}", second["id"].as_str().unwrap());
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            &endpoint,
+            Some(&admin),
+            move_to(0, "approve")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut disabled = state.clone();
+    disabled.config.ingress_synthetic = false;
+    assert_eq!(
+        call(
+            &app_router(disabled),
+            Method::POST,
+            &endpoint,
+            Some(&admin),
+            move_to(1, "simulate_healthy")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, body) = call(
+        &app,
+        Method::POST,
+        &endpoint,
+        Some(&admin),
+        move_to(1, "simulate_healthy"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["stage"],
+        "validated"
+    );
+
+    let (_, _, body) = create().await;
+    let expired: Value = serde_json::from_str(&body).unwrap();
+    let expired_id = expired["id"].as_str().unwrap();
+    sqlx::query("UPDATE ingress_proposals SET payload = json_set(payload, '$.expires_at', '2000-01-01T00:00:00Z') WHERE id = ?")
+        .bind(expired_id).execute(&state.pool).await.unwrap();
+    let (_, _, body) = call(
+        &app,
+        Method::POST,
+        &format!("{api}/{expired_id}"),
+        Some(&admin),
+        move_to(0, "approve"),
+    )
+    .await;
+    assert!(body.contains("proposal_expired"));
+
+    let (_, _, body) = create().await;
+    let stale: Value = serde_json::from_str(&body).unwrap();
+    sample["snapshots"][0]["id"] = json!("fixture-new");
+    std::fs::write(&path, sample.to_string()).unwrap();
+    let (_, _, body) = call(
+        &app,
+        Method::POST,
+        &format!("{api}/{}", stale["id"].as_str().unwrap()),
+        Some(&admin),
+        move_to(0, "approve"),
+    )
+    .await;
+    assert!(body.contains("stale_baseline"));
+
+    let mut conflicting = sample["snapshots"][0]["rows"][0].clone();
+    conflicting["id"] = json!("competing");
+    conflicting["backend"] = json!("competing backend");
+    sample["snapshots"][0]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(conflicting);
+    std::fs::write(&path, sample.to_string()).unwrap();
+    let (_, _, body) = call(
+        &app,
+        Method::POST,
+        api,
+        Some(&admin),
+        input("fixture-new", "candidate"),
+    )
+    .await;
+    let conflict: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(conflict["preview"]["conflicts_after"], json!(["competing"]));
+    let endpoint = format!("{api}/{}", conflict["id"].as_str().unwrap());
+    let (_, _, body) = call(
+        &app,
+        Method::POST,
+        &endpoint,
+        Some(&admin),
+        move_to(0, "approve"),
+    )
+    .await;
+    assert!(body.contains("route_conflict"));
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            &endpoint,
+            Some(&admin),
+            move_to(0, "reject")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (_, _, body) = call(&app, Method::GET, api, Some(&admin), None).await;
+    assert!(body.contains("synthetic_baseline_restored") && body.contains("rejected"));
+}

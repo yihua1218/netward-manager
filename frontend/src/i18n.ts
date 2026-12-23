@@ -5,6 +5,8 @@ const en = {
   translation: {
     dashboard: 'Dashboard',
     inventory: 'Inventory',
+    ingress: 'HTTP/HTTPS ingress',
+    admin_required: 'Administrator access required.',
     settings: 'Settings',
     about: 'About',
     users: 'Users',
@@ -339,6 +341,8 @@ const zhTW = {
   translation: {
     dashboard: '儀表板',
     inventory: '資產清單',
+    ingress: 'HTTP／HTTPS 入口',
+    admin_required: '需要管理員權限。',
     settings: '設定',
     about: '關於',
     users: '使用者',
