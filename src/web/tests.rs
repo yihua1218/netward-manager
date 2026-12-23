@@ -1529,3 +1529,80 @@ async fn static_brand_and_favicon_assets_serve_without_spa_fallback() {
 
     let _ = std::fs::remove_dir_all(&dist_dir);
 }
+
+#[tokio::test]
+async fn ingress_receipts_require_the_existing_admin_session() {
+    let mut state = test_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("receipts.json");
+    std::fs::write(
+        &path,
+        include_str!("../../tests/fixtures/ingress-snapshots.json"),
+    )
+    .unwrap();
+    state.config.ingress_snapshot_file = Some(path.clone());
+    let app = app_router(state.clone());
+    let list = "/api/ingress/snapshots";
+    let compare = "/api/ingress/diff?before=preview-0&after=preview-1";
+    let viewer = sign_in(&state, &app, OWNER).await;
+    let admin = sign_in(&state, &app, ADMIN).await;
+
+    assert_eq!(
+        call(&app, Method::GET, list, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for uri in [list, compare] {
+        let (status, _, body) = call(&app, Method::GET, uri, Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.contains("portal.example.test"));
+    }
+    let (status, headers, body) = call(&app, Method::GET, list, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["snapshots"][0]["id"], "preview-1");
+    assert!(body.contains("synthetic-receipt"));
+    assert!(body.contains("not-configured"));
+
+    let (status, _, body) = call(&app, Method::GET, compare, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let diff: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(diff["changes"].as_array().unwrap().iter().any(|change| {
+        change["id"] == "portal-one"
+            && change["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("dns"))
+    }));
+    assert_ne!(
+        call(&app, Method::POST, list, Some(&admin), None).await.0,
+        StatusCode::OK
+    );
+
+    std::fs::write(&path, r#"{"schema":"unknown","snapshots":[]}"#).unwrap();
+    let (status, _, body) = call(&app, Method::GET, list, Some(&admin), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains(path.to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn unconfigured_ingress_returns_empty_inventory() {
+    let mut state = test_state().await;
+    state.config.ingress_snapshot_file = None;
+    let app = app_router(state.clone());
+    let admin = sign_in(&state, &app, ADMIN).await;
+    let (status, _, body) = call(
+        &app,
+        Method::GET,
+        "/api/ingress/snapshots",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"configured": false, "snapshots": []})
+    );
+}

@@ -1,0 +1,9 @@
+# Read-only ingress inventory
+
+The existing Netward session and administrator role protect `/api/ingress/snapshots` and `/api/ingress/diff?before=<id>&after=<id>`. The `/ingress` page loads those APIs. The browser bundle contains no inventory. Authentication, role decisions and the `no-store` policy use the existing API boundary.
+
+Set `NETWARD_INGRESS_SNAPSHOT_FILE` to an absolute path outside the repository for a local, administrator-supplied JSON file. If the setting is absent, the page shows that the source is unconfigured. Provide an input capped at 2 MiB and update it with an atomic rename. Do not commit production snapshots, raw configuration, credentials, or private endpoints. The file is a curated export, not an adapter's raw response. Treat all displayed strings as administrator-visible.
+
+The `netward.ingress/v1` contract groups routes by stable snapshot ID and network perspective. Each snapshot has an RFC 3339 timestamp. Rows specify domain, port (80 or 443), DNS, edge, SNI, method/path, backend, owner, health, confidence, last verification, optional TLS expiry, and typed observations with origin and revision. A route's ID must remain stable across snapshots for change tracking. Keep internal and external health as separate observations or rows. Use an explicit unknown value for facts not verified. Keep wildcard selectors literal. The conflict alert finds competing exact claims in the same network view; it does not infer overlaps between wildcard or prefix selectors.
+
+The approved collection layer can emit observations tagged Cloudflare DNS, HE DDNS, HAProxy, nginx, Apache, Caddy, or HTTP/TLS probe. This branch reads such receipts from the configured file and does not contact those sources itself. Use the test fixture for an isolated run. Production collectors and write operations are separate changes.

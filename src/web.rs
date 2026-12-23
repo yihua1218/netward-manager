@@ -1,6 +1,7 @@
 mod ai;
 mod center;
 mod devices;
+mod ingress;
 mod oidc;
 use crate::backup;
 use crate::config::{normalize_email, Config};
@@ -452,6 +453,8 @@ fn app_router_with_dist(state: AppState, dist: &std::path::Path) -> Router {
         .route("/api/auth/verify", post(post_verify))
         .route("/api/auth/logout", post(logout))
         .route("/api/inventory", get(get_inventory))
+        .route("/api/ingress/snapshots", get(ingress::snapshots))
+        .route("/api/ingress/diff", get(ingress::diff))
         .route("/api/networks", get(networks))
         .route("/api/topology", get(get_topology))
         .route(
@@ -512,6 +515,7 @@ fn app_router_with_dist(state: AppState, dist: &std::path::Path) -> Router {
         .route("/networks", get(spa_index))
         .route("/assistant", get(spa_index))
         .route("/inventory", get(spa_index))
+        .route("/ingress", get(spa_index))
         .route("/topology", get(spa_index))
         .route("/config", get(spa_index))
         .route("/validation", get(spa_index))
