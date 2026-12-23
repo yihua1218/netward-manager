@@ -20,7 +20,7 @@ type Route = {
   health: Health;
   source: string;
   confidence: string;
-  last_verified: string;
+  last_verified: string | null;
   tls_expiry: string | null;
   observations: Receipt[];
 };
@@ -60,7 +60,12 @@ function routeWarnings(route: Route, context: Route[], now: number, labels: type
   const warnings = [];
   const wildcard = route.host.startsWith('*.');
   if (wildcard) warnings.push(labels.wildcard);
-  if (now - Date.parse(route.last_verified) > day) warnings.push(labels.stale);
+  const lastVerificationStale = route.last_verified && now - Date.parse(route.last_verified) > day;
+  const staleSources = route.observations.some((receipt) =>
+    receipt.state !== 'unknown' && now - Date.parse(receipt.observed_at) > day
+    && !route.observations.some((newer) => newer.source === receipt.source
+      && newer.state !== 'unknown' && Date.parse(newer.observed_at) > Date.parse(receipt.observed_at)));
+  if (lastVerificationStale || staleSources) warnings.push(labels.stale);
   if (route.tls_expiry) {
     const remaining = Date.parse(route.tls_expiry) - now;
     if (remaining < 0) warnings.push(labels.expired);
@@ -154,7 +159,7 @@ export function IngressPage() {
           { key: 'backend', label: labels.backend, children: selected.backend },
           { key: 'owner', label: labels.owner, children: selected.owner },
           { key: 'source', label: labels.source, children: `${selected.source} · ${selected.confidence}` },
-          { key: 'verified', label: labels.verified, children: selected.last_verified },
+          { key: 'verified', label: labels.verified, children: selected.last_verified ?? labels.unknown },
           { key: 'tls', label: labels.until, children: selected.tls_expiry ?? labels.unknown },
         ]} />
         {selected.observations.length > 0 && <ul>{selected.observations.map((item, index) => (

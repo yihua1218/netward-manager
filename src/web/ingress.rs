@@ -45,7 +45,7 @@ struct Route {
     health: Health,
     source: String,
     confidence: Confidence,
-    last_verified: DateTime<FixedOffset>,
+    last_verified: Option<DateTime<FixedOffset>>,
     tls_expiry: Option<String>,
     #[serde(default)]
     observations: Vec<Observation>,
@@ -77,7 +77,7 @@ struct Observation {
     reference: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 enum Source {
     CloudflareDns,
@@ -224,6 +224,14 @@ pub(super) async fn diff(
     .into_response()
 }
 
+fn observation_versions(route: &Route) -> BTreeMap<&Source, (&ObservationState, Option<&str>)> {
+    route
+        .observations
+        .iter()
+        .map(|item| (&item.source, (&item.state, item.revision.as_deref())))
+        .collect()
+}
+
 fn changes<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<Change<'a>> {
     let index = |rows: &'a [Route]| -> BTreeMap<&'a str, &'a Route> {
         rows.iter().map(|row| (row.id.as_str(), row)).collect()
@@ -262,6 +270,10 @@ fn changes<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<Change<'a>> {
                     ("source", a.source != b.source),
                     ("confidence", a.confidence != b.confidence),
                     ("tls_expiry", a.tls_expiry != b.tls_expiry),
+                    (
+                        "observations",
+                        observation_versions(a) != observation_versions(b),
+                    ),
                 ]
                 .into_iter()
                 .filter_map(|(field, changed)| changed.then_some(field))
